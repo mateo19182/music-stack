@@ -6,6 +6,7 @@ makes it another record (a volume number, "remixes", a chapter); quality decides
 """
 import collections
 import difflib
+import hashlib
 import re
 import sqlite3
 import unicodedata
@@ -482,3 +483,21 @@ def ranked(results, album, artist, avoid=(), limit=8):
 def provider(c):
     """Who a candidate comes from, as recorded when it fails: the uploader, the torrent, the playlist."""
     return c.get('torrent_key') or (c.get('url') if c.get('source') == 'youtube' else c.get('username'))
+
+
+def song_from_folder(c, name):
+    """One song out of a Soulseek album folder: the file called `name` (as listed, or its path), as
+    a track candidate that downloads only that file. None when the folder has no such file."""
+    wanted = str(name or '').replace('\\', '/').rsplit('/', 1)[-1].strip().casefold()
+    if not wanted:
+        return None
+    for f in c.get('files') or []:
+        filename = str(f.get('filename') or '')
+        if filename.replace('\\', '/').rsplit('/', 1)[-1].casefold() == wanted:
+            song = {k: v for k, v in c.items() if k not in ('files', 'formats', 'mixed_formats', 'folder_complete',
+                                                             'leaf_folder', 'file_count', 'size')}
+            song.update(id=hashlib.sha256(f"{c.get('id')}\0{wanted}".encode()).hexdigest()[:32], kind='track', title=PATH_STEM.sub('', filename.replace('\\', '/').rsplit('/', 1)[-1]),
+                        album=c.get('title'), filename=filename, size=f.get('size'), format=f.get('format') or c.get('format'),
+                        bitrate=f.get('bitrate') or c.get('bitrate'), duration=f.get('duration'), files=[f], file_count=1)
+            return song
+    return None

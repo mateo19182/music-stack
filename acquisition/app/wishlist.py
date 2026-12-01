@@ -2,13 +2,15 @@
 
 A request is an album, a track, or an exact link. For albums and tracks: the finder (app.finder)
 searches every source and keeps what is that record, sorted by quality; try the best copy, and
-take the next one when a download fails. One search: when nothing is found, or every copy failed, the request is
-parked. A copy picked from search results is tried first; if it fails, the request searches like
-any other. A link is downloaded as given, once.
+take the next one when a download fails. When nothing is found, or every copy failed, the request is
+parked. A parked request searches again on its own: after a few hours when an uploader it needed
+was offline or busy, at once when YouTube comes back for one that could not search it, otherwise a
+week later, then two, then every four weeks. A copy picked from search results is tried first; if
+it fails, the request searches like any other. A link is downloaded as given, once.
 
-Albums and tracks that came in lossy are parked too. Nothing parked is searched until the owner
-searches all parked (search_parked): missing requests search again, lossy ones look for a
-lossless copy, which review swaps in. Downloads are jobs (app.main); a request follows one job at
+Albums and tracks that came in lossy are parked too; they look for a lossless copy, which review
+swaps in, only when the owner searches all parked (search_parked), which also searches every
+missing request at once. Downloads are jobs (app.main); a request follows one job at
 a time. (The table is still called "wishlist".)
 """
 from __future__ import annotations
@@ -25,13 +27,18 @@ import httpx
 from . import matching
 from .finder import MAX_ALBUM_FILES
 from .lookup import album_tracklist
-from .sources import SourceError, SoulseekUnavailable, youtube_url
+from .sources import SourceError, SoulseekUnavailable, UnsearchableQuery, youtube_url
 
 log = logging.getLogger("acquisition")
 
 DAY = 24 * 3600
 LOSSLESS = 3                   # matching.quality of a lossless copy
 MAX_TRIED = 16                 # copies tried before a request gives up, over its search and the one that follows
+SOON = 6 * 3600                # a parked request whose copies failed only for being offline or busy: search again then
+RESEARCH = (7 * DAY, 14 * DAY, 28 * DAY)   # otherwise: a week, two, then every four weeks
+# Download failures that say nothing about the copy, only about its uploader right then.
+TRANSIENT = re.compile(r"offline|unavailable|did not respond|did not start sending|stopped sending|never accepted|"
+                       r"no progress|timed out|connection closed", re.I)
 ACTIVE = ("queued", "downloading", "process_queued", "processing", "publish_queued", "publishing")
 DONE = ("not_found", "gave_up", "skipped")
 KINDS = ("album", "track", "link")
@@ -162,9 +169,9 @@ class Wishlist:
         self.save(item)
         return item
 
-    def retry(self, item):
+    def retry(self, item, note="Retry requested; searching again"):
         item.update(status="wanted", next_search_at=0, candidates=[], searched_at=None, searched_again=False,
-                    retried_at=self.clock(), note="Retry requested; searching again")
+                    retried_at=self.clock(), research_at=None, youtube_skipped=False, note=note)
         if item.get("kind") == "link":
             item.update(tried=[], candidates=[link_candidate(item["url"], item.get("link_kind", "track"))])
         self.save(item)
@@ -178,6 +185,8 @@ class Wishlist:
                 continue
             if item["status"] in ("not_found", "gave_up"):
                 self.retry(item)
+                item.pop("researches", None)   # asked by the owner: the automatic schedule starts over
+                self.save(item)
                 missing += 1
             elif item["status"] == "have" and lossy(item) and not item.get("upgrade_wanted"):
                 item.update(upgrade_wanted=True, candidates=[], retried_at=self.clock(),
@@ -242,6 +251,8 @@ class Wishlist:
             if item.get("upgrade_wanted"):
                 self._next(item, jobs, upgrade=True)
             return
+        if item["status"] in ("not_found", "gave_up") and item["kind"] != "link":
+            self._research_due(item)
         if item["status"] in DONE or item["status"] == "choice":
             return
         if item["kind"] == "album" and matching.superseded(item, [o for o in everything if o["owner"] == item["owner"]
@@ -250,6 +261,30 @@ class Wishlist:
             self.save(item)
             return
         self._next(item, jobs)
+
+    def _research_due(self, item):
+        """A parked request searches again on its own once its time comes (see RESEARCH, SOON), or
+        as soon as YouTube is back when it could not search YouTube; the request then runs as new."""
+        if not item.get("research_at"):
+            # Parked before the schedule existed: a week after its last search.
+            item["research_at"] = (item.get("searched_at") or item.get("retried_at") or self.clock()) + RESEARCH[0]
+            self.save(item)
+        youtube_back = item.get("youtube_skipped") and self.youtube_ready()
+        if self.clock() < item["research_at"] and not youtube_back:
+            return
+        count = item.get("researches", 0) + 1
+        self.retry(item, note="YouTube is back; searching again" if youtube_back else "Searching again on its own")
+        item["researches"] = count
+        self.save(item)
+
+    def _park(self, item, status, note):
+        """Missing for now: when it searches again on its own, said in its note."""
+        failed = [t for t in item.get("tried", []) if (t.get("at") or 0) >= (item.get("retried_at") or 0)]
+        transient = bool(failed) and all(t.get("outcome") == "failed" and TRANSIENT.search(t.get("error") or "") for t in failed)
+        wait = SOON if transient and not item.get("researches") else RESEARCH[min(item.get("researches", 0), len(RESEARCH) - 1)]
+        when = f"{round(wait / 3600)} h" if wait < DAY else f"{round(wait / DAY)} days"
+        item.update(status=status, research_at=self.clock() + wait, youtube_skipped=not self.youtube_ready(),
+                    note=f"{note}; searching again in {when}")
 
     @staticmethod
     def _in_library(library, item):
@@ -401,12 +436,14 @@ class Wishlist:
             return
         if upgrade:
             item.update(upgrade_wanted=False, note=f"In the library (lossy); {why.lower()}; parked")
+        elif item["kind"] == "link":
+            item.update(status="gave_up", note=f"{why} ({len(item['tried'])} tried)")
         elif item["tried"]:
             why = "No other copies found" if why == "Not found" else why
-            item.update(status="gave_up", note=f"{why} ({len(item['tried'])} tried)")
+            self._park(item, "gave_up", f"{why} ({len(item['tried'])} tried)")
         else:
-            item.update(status="not_found", note="Not found on Soulseek, RuTracker or YouTube Music" if self.youtube_ready()
-                        else "Not found on Soulseek or RuTracker; YouTube was not searched (Premium login expired or YouTube paused)")
+            self._park(item, "not_found", "Not found on Soulseek, RuTracker or YouTube Music" if self.youtube_ready()
+                       else "Not found on Soulseek or RuTracker; YouTube was not searched (Premium login expired or YouTube paused)")
         self.save(item)
 
     def _search(self, item):
@@ -427,7 +464,9 @@ class Wishlist:
         found = None
         if self.finder:
             try:
-                found = self.finder.find(item, self.sources(), avoid, self.youtube_ready(), reference)
+                # Searched before and missed: the retry model (match_model_retry) searches it.
+                retry = bool(item.get("searched_again") or item.get("retried_at"))
+                found = self.finder.find(item, self.sources(), avoid, self.youtube_ready(), reference, retry=retry)
             except SoulseekUnavailable:
                 raise
             except SourceError as exc:
@@ -442,8 +481,8 @@ class Wishlist:
         log.info("Request %s: Soulseek search failed: %s", item["id"], str(exc)[:200])
         item["search_errors"] = item.get("search_errors", 0) + 1
         if item["search_errors"] >= limit and not item.get("upgrade_wanted"):
-            item.update(status="not_found", candidates=[], search_errors=0,
-                        note=f"Soulseek failed on {limit} searches in a row ({str(exc)[:120]}); parked")
+            item.update(candidates=[], search_errors=0)
+            self._park(item, "not_found", f"Soulseek failed on {limit} searches in a row ({str(exc)[:120]})")
         self.save(item)
         return None
 
@@ -462,6 +501,8 @@ class Wishlist:
                 found = future.result()
             except SoulseekUnavailable:
                 raise
+            except UnsearchableQuery:
+                continue   # symbols only: Soulseek has nothing to match, the other sources still do
             except SourceError as exc:
                 if source == "soulseek":
                     return self._search_failed(item, exc)
@@ -583,7 +624,8 @@ class Wishlist:
                 "candidates": len(item.get("candidates", [])), "next": [
                     {k: c.get(k) for k in ("id", "source", "username", "provider", "title", "format", "bitrate", "file_count", "seeders", "reason")}
                     for c in item.get("candidates", [])[:5]],
-                "searched_at": item.get("searched_at"), "next_search_at": item.get("next_search_at") or None,
+                "searched_at": item.get("searched_at"),
+                "next_search_at": (item.get("research_at") if item["status"] in ("not_found", "gave_up") else item.get("next_search_at")) or None,
                 "job": {"id": job["id"], "stage": job["stage"], "progress": job.get("progress"), "detail": job.get("detail"),
                         "source": (job.get("candidate") or {}).get("source")} if job else None}
 

@@ -34,10 +34,15 @@ SoundCloud, Bandcamp and Vimeo URLs are supported.
    Music at once; the copies that are that record are ranked by quality
    (lossless first; ties go to whoever can send now) and tried one by one. A copy
    that sends nothing for 10 minutes is dropped for the next one. When nothing is
-   found, or every copy failed, the request is parked. Lossy arrivals, and albums
-   already in the library as lossy files, are parked too. Nothing parked is
-   searched until you press Search all parked: missing requests search again and
-   lossy ones look for a lossless copy. YouTube is used only with a Premium login (256 kbps), one album at a
+   found, or every copy failed, the request is parked and searches again on its
+   own: after 6 hours when the only copies failed because their uploaders were
+   offline or busy, at once when YouTube comes back for one that could not search
+   it, otherwise a week later, then two weeks, then every four weeks. A request
+   searched again is searched by `match_model_retry` when set (a stronger model),
+   with up to `finder_searches` searches (10). Lossy arrivals, and albums already
+   in the library as lossy files, are parked too: they look for a lossless copy
+   only when you press Search all parked, which also searches every missing
+   request at once. YouTube is used only with a Premium login (256 kbps), one album at a
    time with pauses between tracks, and can be switched off (`youtube_enabled`).
    The login is checked every six hours, and at once when a download finds no
    Premium format; an expired login sends a Telegram alert and stops YouTube.

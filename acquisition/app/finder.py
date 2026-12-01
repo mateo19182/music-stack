@@ -1,6 +1,7 @@
 """Finding a request's copies: the model searches the sources and picks; code keeps the facts.
 
-The model (cliproxy Haiku by default) gets the request and its MusicBrainz reference, searches
+The model (cliproxy Haiku by default; `match_model_retry` for a request searched again) gets the
+request and its MusicBrainz reference, searches
 Soulseek, torrents and YouTube with the same search the web app's Find music uses, and names the
 results that are the record. Code shows it only results it may take (acceptable quality, an
 uploader not tried yet, an album-sized folder), refuses ids it never showed, and orders the picks
@@ -20,12 +21,12 @@ import httpx
 
 from . import matching
 from .llm import DEFAULT_MODEL, Endpoint, cost
-from .sources import SoulseekUnavailable, SourceError
+from .sources import SoulseekUnavailable, SourceError, UnsearchableQuery
 
 log = logging.getLogger("acquisition")
 
-MAX_SEARCHES = 6
-MAX_TURNS = 10
+MAX_SEARCHES = 10         # a request that missed often needed a 7th or 8th try (the album a song is on, a spelling)
+MAX_TURNS = 14
 SHOWN = 20                 # results per search the model sees
 MAX_ALBUM_FILES = 60       # a bigger Soulseek folder is a collection, not one album
 MAX_PICKS = 8
@@ -48,6 +49,9 @@ How to search:
   brackets ("(Deluxe Version)", "(feat. X)"), the album the song is on, the artist alone to browse their folders
 - the reference from MusicBrainz says what the record is: a single asked for as an album is one song, so search
   for that song with kind track
+- a song: Soulseek shares songs mostly inside album folders, often named only by track number and title. When a
+  track search misses, search the album it is on (wanted.album, or the reference's title) with kind album, and
+  pick the folder with the file that is the song
 - a compilation is often filed under its label or "Various Artists": search its title
 - stop once you have a few good copies; you have at most {searches} searches
 
@@ -57,8 +61,10 @@ Which results are the record:
   sped-up or karaoke version, a compilation or soundtrack bundle, unless the request names that version
 - an album must be complete or nearly: compare with the reference tracklist; one missing track or a bonus track or
   two is fine, a folder holding a few songs of the album is not
-- a song: pick files from kind track searches, never a folder or release; the same recording; its length should match the reference within about 5 seconds; it may sit in a
-  folder of another release (single, EP, compilation); a file found by its title must have the artist in its path
+- a song: pick a file from a kind track search, or a Soulseek album folder holding it with "file" set to that
+  file's name as listed (only that file is downloaded); never a torrent or a YouTube album. The same recording; its
+  length should match the reference within about 5 seconds; it may sit in a folder of another release (single, EP,
+  compilation); a file found by its title must have the artist in its path
 - names may be messy: years, formats, catalog numbers, scene names, track numbers, other scripts are fine
 - substitute true marks a copy that is close but not exactly the request, for the owner to decide: another edition
   of the album (the plain album for a deluxe one, or the reverse), a single's song inside the album it joined, or a
@@ -80,6 +86,7 @@ FINISH_TOOL = {"name": "finish", "description": "The results that are the reques
                    "picks": {"type": "array", "items": {"type": "object", "properties": {
                        "id": {"type": "string"},
                        "reason": {"type": "string", "description": "Under 15 words."},
+                       "file": {"type": "string", "description": "A song picked from an album folder: the file name that is the song, as listed."},
                        "substitute": {"type": "boolean", "description": "Close but not exactly the request."}},
                        "required": ["id", "reason"]}},
                    "note": {"type": "string", "description": "One sentence: what you searched and found, or why nothing fits."}},
@@ -127,32 +134,42 @@ class Finder:
     def __init__(self, config, post=httpx.post):
         self.endpoint = Endpoint(config)
         self.model = config.get("match_model") or DEFAULT_MODEL
+        # A stronger model for requests searched again (the first search missed); unset: the same model.
+        self.retry_model = config.get("match_model_retry") or self.model
+        self.searches = int(config.get("finder_searches") or MAX_SEARCHES)
         self.enabled = bool(self.endpoint.key) and config.get("llm_matching", True)
         self.post = post
         self.usage = {"calls": 0, "input": 0, "output": 0}
+        self.spent = 0.0
 
     def cost(self):
-        return cost(self.model, self.usage["input"], self.usage["output"])
+        return self.spent
 
-    def find(self, item, sources, avoid=(), youtube=True, reference=None):
+    def find(self, item, sources, avoid=(), youtube=True, reference=None, retry=False):
         """The copies of a request, best first, or None when the model could not finish (unavailable,
         error, no answer): the caller then uses the rules. Soulseek being down raises. The searches
-        and the model's note are left in item["searches"] and item["search_note"]."""
+        and the model's note are left in item["searches"] and item["search_note"]. `retry`: the
+        request is searched again, so the retry model searches it."""
         if not self.enabled:
             return None
+        model = self.retry_model if retry else self.model
         wanted = {"kind": item["kind"], "artist": item["artist"], "album": item.get("album") or None,
                   "title": item.get("title") or None, "year": item.get("year")}
         reference = reference and {k: reference.get(k) for k in ("title", "artist", "date", "type")} | {
             "tracks": [{"title": t, "seconds": s} for t, s in reference.get("tracks") or []][:40]}
         sources_note = "YouTube is not available now." if not youtube else ""
-        messages = [{"role": "system", "content": SYSTEM.format(searches=MAX_SEARCHES)},
+        messages = [{"role": "system", "content": SYSTEM.format(searches=self.searches)},
                     {"role": "user", "content": json.dumps({"wanted": wanted, "reference": reference, "note": sources_note or None},
                                                            ensure_ascii=False)}]
         shown, log_ = {}, []
         item["searches"] = log_
         lock = threading.Lock()
-        for _ in range(MAX_TURNS):
-            message = self._call(messages)
+        for _ in range(MAX_TURNS + self.searches - MAX_SEARCHES):
+            message = self._call(messages, model)
+            if message is None and model != self.model:
+                log.warning("Request %s: retry model %s unavailable; searching with %s", item.get("id"), model, self.model)
+                model = self.model
+                message = self._call(messages, model)
             if message is None:
                 return None
             calls = message.get("tool_calls") or []
@@ -167,7 +184,7 @@ class Finder:
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(answer, ensure_ascii=False)})
             if not searches:
                 messages.append({"role": "user", "content": "Call search or finish."})
-        log.warning("Request %s: the finder did not finish in %d turns", item.get("id"), MAX_TURNS)
+        log.warning("Request %s: the finder did not finish in %d turns", item.get("id"), MAX_TURNS + self.searches - MAX_SEARCHES)
         return None
 
     def _search(self, call, sources, avoid, youtube, shown, log_, lock):
@@ -183,13 +200,18 @@ class Finder:
         with lock:
             if any((e["query"].casefold(), e["source"], e["kind"]) == (query.casefold(), source, kind) for e in log_):
                 return {"error": "You already ran this search: its results are above."}
-            if len(log_) >= MAX_SEARCHES:
+            if len(log_) >= self.searches:
                 return {"error": "No searches left: call finish."}
             log_.append(entry)
         try:
             results = search(sources, query, source, kind)
         except SoulseekUnavailable:
             raise
+        except UnsearchableQuery:
+            # Only symbols or one-letter words: the words are the problem, not Soulseek.
+            entry["error"] = "nothing searchable"
+            return {"error": "Soulseek cannot search those words (symbols or one-letter words only): search other words, "
+                             "the album, or the artist alone."}
         except SourceError as exc:
             if source == "soulseek":
                 raise
@@ -217,7 +239,10 @@ class Finder:
             if not c or matching.provider(c) in seen or not eligible(c, avoid):
                 continue
             if item["kind"] == "track" and c.get("kind") != "track":
-                continue   # a song is one file, not the folder or release around it
+                # A song is one file: from a Soulseek album folder, only the file the model named.
+                c = matching.song_from_folder(c, p.get("file")) if c.get("source") == "soulseek" else None
+                if not c:
+                    continue
             seen.add(matching.provider(c))
             c = {**c, "judged": "model", "reason": str(p.get("reason") or "")[:200]}
             if p.get("substitute") is True:
@@ -228,10 +253,10 @@ class Finder:
         picks.sort(key=lambda c: (bool(c.get("substitute")), -matching.quality(c)) + matching.availability(c))
         return picks[:MAX_PICKS]
 
-    def _call(self, messages):
+    def _call(self, messages, model):
         try:
             response = self.post(self.endpoint.url, timeout=120, headers=self.endpoint.headers(), json={
-                "model": self.model, "max_tokens": 2000, "temperature": 0, "messages": messages,
+                "model": model, "max_tokens": 2000, "temperature": 0, "messages": messages,
                 "tools": [{"type": "function", "function": t} for t in (SEARCH_TOOL, FINISH_TOOL)],
                 # A required tool call also keeps the proxy from adding extended thinking.
                 "tool_choice": "required"})
@@ -241,6 +266,7 @@ class Finder:
             self.usage["calls"] += 1
             self.usage["input"] += int(usage.get("prompt_tokens") or 0)
             self.usage["output"] += int(usage.get("completion_tokens") or 0)
+            self.spent += cost(model, int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
             return (data.get("choices") or [{}])[0].get("message") or {}
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
             status = getattr(getattr(exc, "response", None), "status_code", None)

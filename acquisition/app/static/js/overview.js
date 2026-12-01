@@ -42,7 +42,7 @@ function renderOverview() {
     step("Processing", st.processing, "requests", "progress"),
     step("Review", s.needs_you.reviews, "needs"),
     step("In library", st.have, "requests", "have"),
-  ].join('<span class="arrow" aria-hidden="true">→</span>')}</div><div class="pipeline side">${step("Parked", missing, "requests", "missing", "Searched once; nobody had it or every copy failed. Searched again only when you search all parked")}${st.skipped ? step("Skipped", st.skipped, "requests", "skipped") : ""}<div class="parked-search"><button class="quiet" data-search-parked="" ${missing || s.lossy ? "" : "disabled"}>Search all parked</button><span class="muted">${[
+  ].join('<span class="arrow" aria-hidden="true">→</span>')}</div><div class="pipeline side">${step("Parked", missing, "requests", "missing", "Nobody had it or every copy failed. Each searches again on its own (hours, a week, two, then every four), or now when you search all parked")}${st.skipped ? step("Skipped", st.skipped, "requests", "skipped") : ""}<div class="parked-search"><button class="quiet" data-search-parked="" ${missing || s.lossy ? "" : "disabled"}>Search all parked</button><span class="muted">${[
     plural(missing, "missing request"),
     s.lossy ? `${plural(s.lossy, "lossy request")} to look for a lossless copy${s.upgrading ? ` (${s.upgrading.toLocaleString()} searching now)` : ""}` : "",
     s.parked_searched_at ? `last searched ${relativeTime(s.parked_searched_at)}` : "",
