@@ -806,3 +806,22 @@ def test_video_titles_album_pages_and_playlists_give_artist_and_title(monkeypatc
         Sources({}).identify_link("https://burial.bandcamp.com/")
     with pytest.raises(SourceError, match="paused"):
         Sources({"youtube_enabled": False}).identify_link("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+
+def test_soulseek_infrastructure_errors_are_outages_and_symbol_titles_are_unsearchable():
+    import httpx
+    import pytest
+    from app.sources import SoulseekUnavailable, UnsearchableQuery, soulseek_query
+    connected = 'The server connection must be connected and logged in to perform a search (currently: Connecting)'
+    empty = "The field SearchText can not be null, empty, or consist of only whitespace."
+    for status, detail, error in [(409, connected, SoulseekUnavailable), (400, empty, UnsearchableQuery)]:
+        response = httpx.Response(status, json=detail, request=httpx.Request('POST', 'http://slskd/api/v0/searches'))
+        with patch('app.sources.httpx.request', return_value=response), pytest.raises(error):
+            Sources({})._slskd('POST', '/searches', json={})
+    # Combining marks and symbols never reach a peer; letters in any script do.
+    assert soulseek_query('()vȯ)) ̷̨ʅ(۝ʅ(Ɵʅ():::()̵̳̗̊(Ɵʅ()vȯ)) ̷̨ʅ') == 'vȯ vȯ'
+    assert soulseek_query('✧✧✧ ළඕ') == 'ළඕ'
+    assert soulseek_query('アトラスサウンドチーム Serenade') == 'アトラスサウンドチーム serenade'
+    with patch.object(Sources, '_soulseek_once') as once, pytest.raises(UnsearchableQuery):
+        Sources({}).search('✧ ✧ ̷̨', 'soulseek')
+    once.assert_not_called()

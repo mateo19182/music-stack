@@ -45,6 +45,9 @@ def soulseek_query(text):
     text = ACRONYM.sub(lambda m: m.group().replace(".", ""), text)   # "R.A.V.E." is "rave", not four dropped letters
     text = re.sub(r"\s(?:feat|ft|featuring)\b.*$", " ", text)
     words = _PUNCTUATION.sub(" ", text).split()
+    # Only letters and digits reach a peer: combining marks and symbols ("ʅ̷̨", "✧") make slskd
+    # refuse the whole search as empty (2026-11, titles drawn in Unicode art).
+    words = ["".join(ch for ch in w if unicodedata.category(ch)[0] in "LN") for w in words]
     words = [w for w in words if (len(w) > 1 or w.isdigit()) and w not in FILTERED_TERMS]
     query = " ".join(words)
     for phrase, kept in FILTERED_PHRASES.items():
@@ -112,6 +115,10 @@ class DownloadCancelled(SourceError):
 
 class SoulseekUnavailable(SourceError):
     """slskd or its network is down or overloaded: not the uploader's fault, so the job waits."""
+
+
+class UnsearchableQuery(SourceError):
+    """A query with nothing a Soulseek peer can match: try other words, it is not an outage."""
 
 
 class PremiumFormatMissing(SourceError):
@@ -475,6 +482,13 @@ class Sources:
                 detail = _detail(exc.response.json())
             except ValueError:
                 detail = _detail(exc.response.text)
+            if exc.response.status_code == 409 and re.search(r'logged in|connected', detail, re.I):
+                # "The server connection must be connected and logged in": slskd is between logins.
+                raise SoulseekUnavailable(f'Soulseek is not logged in' + (f': {detail}.' if detail else '.') +
+                                          ' Retry when the connection recovers.') from None
+            if exc.response.status_code == 400 and path == '/searches':
+                raise UnsearchableQuery(f'Soulseek refused the search' + (f': {detail}.' if detail else '.') +
+                                        ' Search other words.') from None
             if exc.response.status_code == 429:
                 raise SoulseekUnavailable('Soulseek is busy. Wait for the current operation to finish, then retry; partial files are retained.') from None
             parts = path.split('/')
@@ -626,7 +640,7 @@ class Sources:
             selected["torrent"] = self._search_torrent
         if source != "all":
             selected = {source: selected[source]}
-        errors, results = {}, []
+        errors, failures, results = {}, [], []
         with ThreadPoolExecutor(max_workers=len(selected)) as executor:
             futures = {name: executor.submit(search, query, kind) for name, search in selected.items()}
             for name, future in futures.items():
@@ -634,15 +648,18 @@ class Sources:
                     results.extend(future.result())
                 except Exception as exc:
                     errors[name] = str(exc) if isinstance(exc, SourceError) else f"{name} search failed. Try again."
+                    failures.append(exc)
         self.last_errors = errors
         if len(errors) == len(selected):
+            if len(failures) == 1 and isinstance(failures[0], SourceError):
+                raise failures[0]   # one source: keep its kind (an outage, a query it cannot search)
             raise SourceError(" ".join(errors.values()))
         return results
 
     def _search_soulseek(self, query, kind):
         cleaned = soulseek_query(query)
         if not cleaned:
-            raise SourceError("Nothing searchable on Soulseek in that query; add an album or track name.")
+            raise UnsearchableQuery("Nothing searchable on Soulseek in that query; add an album or track name.")
         results = self._soulseek_once(cleaned, kind)
         plain = without_accents(cleaned)
         if plain != cleaned:

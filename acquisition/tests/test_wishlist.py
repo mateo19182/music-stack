@@ -91,18 +91,25 @@ class WishlistTests(unittest.TestCase):
         self.assertEqual(len(sources.calls), searches)   # no new search
         self.assertEqual(self.queued[-1]["requested_album"], "Jazz Codes")
 
-    def test_one_search_then_missing_until_searched_again(self):
+    def test_a_missing_request_searches_again_on_its_own_a_week_then_two_then_four_later(self):
         sources = FakeSources({})
         w = self.wishlist(sources)
         item = w.add("mateo", "Moor Mother", "Jazz Codes")
         w.tick()
-        self.assertEqual(self.store.get("wishlist", item["id"])["status"], "not_found")
-        calls = len(sources.calls)
-        self.clock[0] += 30 * 24 * 3600
-        w.tick()
-        self.assertEqual(len(sources.calls), calls)   # no scheduled searches
-        w.retry(self.store.get("wishlist", item["id"]))
+        saved = self.store.get("wishlist", item["id"])
+        self.assertEqual(saved["status"], "not_found")
+        self.assertTrue(saved["note"].endswith("searching again in 7 days"))
+        for days in (7, 14, 28, 28):
+            calls = len(sources.calls)
+            self.clock[0] += (days - 1) * 24 * 3600
+            w.tick()
+            self.assertEqual(len(sources.calls), calls)   # not yet
+            self.clock[0] += 24 * 3600
+            w.tick()
+            self.assertGreater(len(sources.calls), calls)
+            self.assertEqual(self.store.get("wishlist", item["id"])["status"], "not_found")
         sources.results["soulseek"] = [slsk("a")]
+        w.retry(self.store.get("wishlist", item["id"]))
         w.tick()
         self.assertEqual(self.queued[-1]["username"], "a")
 
@@ -115,10 +122,33 @@ class WishlistTests(unittest.TestCase):
         w.tick()
         saved = self.store.get("wishlist", item["id"])
         self.assertEqual(saved["status"], "gave_up")
+        self.assertTrue(saved["note"].endswith("searching again in 7 days"))   # "x" is not an offline uploader
         calls = len(sources.calls)
-        self.clock[0] += 30 * 24 * 3600
+        self.clock[0] += 6 * 24 * 3600
         w.tick()
         self.assertEqual(len(sources.calls), calls)
+        self.clock[0] += 24 * 3600
+        sources.results["soulseek"] = [slsk("a"), slsk("b")]
+        w.tick()
+        self.assertGreater(len(sources.calls), calls)
+        self.assertEqual(self.queued[-1]["username"], "a")   # a retry asks a failed uploader again
+
+    def test_a_request_whose_only_uploader_was_offline_searches_again_within_hours(self):
+        sources = FakeSources({"soulseek": [slsk("a")]})
+        w = self.wishlist(sources)
+        item = w.add("mateo", "Moor Mother", "Jazz Codes")
+        w.tick()
+        self.finish(item["id"], "failed", failed_stage="download", progress=0,
+                    error="Soulseek returned HTTP 404: User a appears to be offline. Retry or choose another source.")
+        w.tick()
+        saved = self.store.get("wishlist", item["id"])
+        self.assertEqual(saved["status"], "gave_up")
+        self.assertTrue(saved["note"].endswith("searching again in 6 h"))
+        calls = len(sources.calls)
+        self.clock[0] += 6 * 3600
+        w.tick()
+        self.assertGreater(len(sources.calls), calls)
+        self.assertEqual(len(self.queued), 2)
 
     def test_a_lossy_album_is_parked_until_the_owner_searches_all_parked(self):
         sources = FakeSources({"youtube": [yt("Jazz Codes", "Moor Mother - Topic", "OLAK5uy_j", "Moor Mother")]})
@@ -165,9 +195,9 @@ class WishlistTests(unittest.TestCase):
         w.tick()
         self.assertEqual(self.store.get("wishlist", item["id"])["status"], "not_found")
         calls = len(sources.calls)
-        self.clock[0] += 60 * 24 * 3600
+        self.clock[0] += 2 * 24 * 3600
         w.tick()
-        self.assertEqual(len(sources.calls), calls)
+        self.assertEqual(len(sources.calls), calls)   # its own search is days away
         sources.results["soulseek"] = [slsk("a")]
         self.assertEqual(w.search_parked("mateo", "Elsewhere"), (0, 0))   # another list: untouched
         self.assertEqual(w.search_parked("mateo"), (1, 0))
@@ -554,6 +584,25 @@ def test_the_search_budget_and_unavailable_sources_are_the_model_s_to_handle(tmp
     assert store.get("wishlist", item["id"])["status"] == "not_found"
 
 
+def test_a_song_request_takes_one_file_out_of_an_album_folder(tmp_path):
+    store, queued = Store(tmp_path / "a.db"), []
+    folder = {**slsk("pantera", folder="Baby Pantera - NONCHALANT"), "files": [
+        {"filename": "Music\\Baby Pantera - NONCHALANT\\03 NO MIDDLE MAN.mp3", "size": 5, "format": "mp3", "bitrate": 320, "duration": 144},
+        {"filename": "Music\\Baby Pantera - NONCHALANT\\04 mula Juice.mp3", "size": 6, "format": "mp3", "bitrate": 320, "duration": 215}],
+        "file_count": 2, "format": "mp3", "bitrate": 320}
+    f, model = finder([search("baby pantera no middle man", kind="track")], [search("baby pantera nonchalant")],
+                      [("finish", {"picks": [{"id": "r1", "reason": "track 3 of the album", "file": "04 mula Juice.mp3"}],
+                                   "note": "inside the album"})])
+    w = _wishlist(store, FakeSources({"soulseek": [folder]}), f, queued)
+    item = w.add("mateo", "Baby Pantera", "NONCHALANT", kind="track", title="mula Juice")
+    w.tick()
+    assert "search the album it is on" in model.sent[0]["messages"][0]["content"]
+    assert len(queued) == 1 and queued[0]["kind"] == "track"
+    assert [f["filename"].rsplit("\\", 1)[-1] for f in queued[0]["files"]] == ["04 mula Juice.mp3"]
+    assert queued[0]["requested_title"] == "mula Juice" and queued[0]["duration"] == 215
+    assert store.get("wishlist", item["id"])["status"] == "queued"
+
+
 def test_a_song_request_takes_files_not_the_album_folder_around_them(tmp_path):
     store, queued = Store(tmp_path / "a.db"), []
     folder = slsk("usb", folder="Fred again.. - USB")
@@ -579,6 +628,87 @@ def test_a_substitute_waits_for_a_choice_and_a_single_s_song_keeps_its_title(tmp
     w.choose(saved, "s-gibbs")
     w.tick()
     assert queued[0]["requested_title"] == "1995" and "requested_album" not in queued[0]
+
+
+def test_a_query_soulseek_cannot_search_is_not_an_outage(tmp_path):
+    store, queued = Store(tmp_path / "a.db"), []
+    class Symbols(FakeSources):
+        def search(self, query, source, kind):
+            self.calls.append((query, source))
+            if source == "soulseek":
+                raise wishlist_module.UnsearchableQuery("Nothing searchable on Soulseek in that query")
+            return list(self.results.get(source, []))
+    track = {"id": "y-1", "source": "youtube", "kind": "track", "title": "ʅ(ƟӨ)ʃ", "official": True, "uploader": "Atlus - Topic",
+             "artist": "Atlus", "url": "https://www.youtube.com/watch?v=abc", "duration": 100}
+    sources = Symbols({"youtube": [track]})
+    w = _wishlist(store, sources, None, queued)
+    item = w.add("mateo", "Atlus", "ʅ(ƟӨ)ʃ", kind="track", title="ʅ(ƟӨ)ʃ")
+    w.tick()
+    saved = store.get("wishlist", item["id"])
+    assert saved.get("search_errors", 0) == 0 and "Soulseek failed" not in saved["note"]
+    assert {s for _, s in sources.calls} == {"soulseek", "youtube"}
+
+
+def test_the_finder_tells_the_model_soulseek_cannot_search_those_words(tmp_path):
+    store, queued = Store(tmp_path / "a.db"), []
+    class Symbols(FakeSources):
+        def search(self, query, source, kind):
+            self.calls.append((query, source))
+            raise wishlist_module.UnsearchableQuery("Nothing searchable on Soulseek in that query")
+    f, model = finder([search("ʅ(ƟӨ)ʃ", kind="track")], [("finish", {"picks": [], "note": "nothing"})])
+    w = _wishlist(store, Symbols({}), f, queued)
+    item = w.add("mateo", "Atlus", "ʅ(ƟӨ)ʃ", kind="track", title="ʅ(ƟӨ)ʃ")
+    w.tick()
+    answer = jsonlib.loads(model.sent[1]["messages"][-1]["content"])
+    assert "cannot search those words" in answer["error"]
+    saved = store.get("wishlist", item["id"])
+    assert saved["status"] == "not_found" and "Soulseek failed" not in saved["note"]
+
+
+def test_a_searched_again_request_uses_the_retry_model_and_a_bigger_budget(tmp_path):
+    store, queued = Store(tmp_path / "a.db"), []
+    model = ScriptedModel([search("q")], [("finish", {"picks": [], "note": "x"})],
+                          [search("q2")], [("finish", {"picks": [], "note": "x"})])
+    f = Finder({"llm_api_key": "test", "match_model_retry": "claude-sonnet-5-5"}, post=model)
+    assert f.searches == finder_module.MAX_SEARCHES == 10
+    w = _wishlist(store, FakeSources({}), f, queued)
+    item = w.add("mateo", "Moor Mother", "Jazz Codes")
+    w.tick()
+    assert {m["model"] for m in model.sent} == {"claude-haiku-5-5"}
+    w.retry(store.get("wishlist", item["id"]))
+    w.tick()
+    assert [m["model"] for m in model.sent[2:]] == ["claude-sonnet-5-5"] * 2
+    assert "at most 10 searches" in model.sent[0]["messages"][0]["content"]
+
+
+def test_an_unavailable_retry_model_falls_back_to_the_usual_one(tmp_path):
+    store, queued = Store(tmp_path / "a.db"), []
+    model = ScriptedModel(None, [("finish", {"picks": [], "note": "x"})])
+    f = Finder({"llm_api_key": "test", "match_model_retry": "claude-sonnet-5-5"}, post=model)
+    item = {"id": "i", "kind": "album", "artist": "Moor Mother", "album": "Jazz Codes"}
+    assert f.find(item, FakeSources({}), retry=True) == []
+    assert [m["model"] for m in model.sent] == ["claude-sonnet-5-5", "claude-haiku-5-5"]
+
+
+def test_a_parked_request_that_missed_youtube_searches_again_when_it_is_back(tmp_path):
+    store, queued = Store(tmp_path / "a.db"), []
+    youtube = [False]
+    def enqueue(candidate, user):
+        id = uid()
+        store.put("jobs", id, {"candidate": candidate, "source": candidate["source"]}, owner=user["username"], stage="queued", created_at=now())
+        queued.append(candidate)
+        return {"id": id}
+    sources = FakeSources({"youtube": [yt("Jazz Codes", "Moor Mother - Topic", "OLAK5uy_j", "Moor Mother")]})
+    w = Wishlist(store, {"navidrome_db": "/nonexistent"}, lambda: sources, enqueue, tracklist=lambda item: None,
+                 youtube_ready=lambda: youtube[0])
+    item = w.add("mateo", "Moor Mother", "Jazz Codes")
+    w.tick()
+    assert store.get("wishlist", item["id"])["status"] == "not_found"
+    w.tick()
+    assert not queued
+    youtube[0] = True
+    w.tick()
+    assert queued and queued[-1]["source"] == "youtube"
 
 
 def test_a_request_whose_soulseek_search_keeps_failing_is_parked(tmp_path):
