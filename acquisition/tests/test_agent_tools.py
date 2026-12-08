@@ -50,6 +50,8 @@ def initialize(instance):
     ("decide_review", {"id": "job", "action": "reject"}, "POST", "/api/jobs/job/reject", {}),
     ("answer_check", {"username": "peer", "message": "watermelon"}, "POST", "/api/soulseek/checks/peer/reply", {"message": "watermelon"}),
     ("library", {"q": "Sauna", "genre": "Funk", "key": "Cm", "bpm_min": 90, "bpm_max": 110, "page": 2, "sort": "album"}, "GET", "/api/library", {"q": "Sauna", "genre": "Funk", "key": "Cm", "bpm_min": "90", "bpm_max": "110", "page": "2", "sort": "album"}),
+    ("library", {"like": "f1", "bpm_max": 130}, "GET", "/api/library", {"like": "f1", "bpm_max": "130"}),
+    ("library", {"describe": "dark rolling drum and bass"}, "GET", "/api/library", {"describe": "dark rolling drum and bass"}),
     ("library_action", {"action": "unshare", "file_ids": ["f1", "f2"]}, "POST", "/api/library/unshare", {"file_ids": ["f1", "f2"]}),
     ("library_action", {"action": "delete", "file_ids": ["f1"]}, "POST", "/api/library/delete", {"file_ids": ["f1"]}),
     ("request_approval_token", {"name": "reviewer", "can_approve": True}, "POST", "/api/agents/requests", {"name": "reviewer", "can_approve": True}),

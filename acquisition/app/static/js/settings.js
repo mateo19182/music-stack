@@ -87,7 +87,7 @@ async function loadAnalysis() {
   state.analysisRunning = data.status === "running";
   $("#start-analysis").hidden = state.analysisRunning;
   $("#cancel-analysis").hidden = !state.analysisRunning;
-  const counts = `Added ${data.bpm_added || 0} BPM, ${data.key_added || 0} keys, ${data.genre_added || 0} genres, ${data.year_added || 0} years and ${data.mood_added || 0} moods; rewrote ${data.key_normalized || 0} keys as Camelot and ${data.genre_normalized || 0} genre spellings${data.audio_models === false ? "; audio models not installed, so no moods" : ""}${data.long_recordings ? `, ${data.long_recordings} long recordings skipped` : ""}${data.no_estimate ? `, ${data.no_estimate} without a confident estimate` : ""}${data.failed ? `, ${data.failed} failed` : ""}.`;
+  const counts = `Added ${data.bpm_added || 0} BPM, ${data.key_added || 0} keys, ${data.genre_added || 0} genres, ${data.year_added || 0} years and ${data.mood_added || 0} moods; rewrote ${data.key_normalized || 0} keys as Camelot and ${data.genre_normalized || 0} genre spellings${data.long_recordings ? `, ${data.long_recordings} long recordings skipped` : ""}${data.no_estimate ? `, ${data.no_estimate} without a confident estimate` : ""}${data.failed ? `, ${data.failed} failed` : ""}.`;
   $("#analysis-status").textContent =
     data.status === "running"
       ? `Checking ${data.checked || 0} of ${data.total || 0} tracks. ${counts}`

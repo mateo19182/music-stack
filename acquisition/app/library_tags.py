@@ -6,11 +6,10 @@ from pathlib import Path
 
 from mediafile import MediaFile
 
-from .audio_models import SAMPLE_RATE
 from .descriptors import fill_descriptors
-from .ingestion import BPM_KEY_MAX_SECONDS, MAX_ANALYSIS_SECONDS, _analyze, _decode, _hash, _json, estimate_source
+from .ingestion import _hash, _json
 from .keys import camelot
-from .tags import FIELDS, genres, read_tags, write_tags  # noqa: F401  re-exported for the API
+from .tags import FIELDS, genres, read_tags, set_tag, split_values, unique, write_tags  # noqa: F401  re-exported for the API
 
 
 def update_sidecar(path, tags, analysis_source):
@@ -24,12 +23,18 @@ def update_sidecar(path, tags, analysis_source):
     _json(sidecar, record)
 
 
-def needs_analysis(record, moods=True):
-    """Something missing, or a key or genre written in a form that should be rewritten."""
-    tag = record.get('key_tag')
-    return (not record.get('bpm') or not (record.get('key') or tag) or bool(tag and camelot(tag))
-            or not record.get('genres') or bool(record.get('genre_tag')) or not record.get('year')
-            or (moods and not record.get('mood')))
+# DJ mixes and live sets have no single tempo or key worth tagging.
+BPM_KEY_MAX_SECONDS = 10 * 60
+# A full album, live set or mix in one file has no single genre or mood either.
+MAX_ANALYSIS_SECONDS = 20 * 60
+SOURCES = {'bpm': 'beat-this-estimate', 'key': 'essentia-edma-key-estimate',
+           'genre': 'maest-discogs400-estimate', 'mood': 'discogs-effnet-mood-estimate'}
+
+
+def needs_analysis(record, version):
+    """Not analysed by this analyzer version yet (which also gives it an embedding), or written in a
+    form that should be rewritten."""
+    return record.get('analysis_version') != version or spelling_outdated(record)
 
 
 def spelling_outdated(record):
@@ -39,36 +44,43 @@ def spelling_outdated(record):
     return (bool(raw) and genres(raw) != raw) or bool(tag and camelot(tag) and camelot(tag) != tag)
 
 
-def analyze_file(path, catalog=None, models=None, cancelled=lambda: False):
+def analyze_file(path, catalog=None, analyzer=None):
     """Fill missing BPM, key, genre, year and mood, and rewrite key and genre spellings.
 
-    Values already present are never replaced, and a key tag that is not a key
-    is left for manual review. Returns (changes, sources, note).
+    Values already present are never replaced; catalogs come before audio estimates for
+    genre, and a key tag that is not a key is left alone. Returns (changes, sources, note, version).
     """
     media = MediaFile(str(path))
     raw = (media.initial_key or '').strip()
     changes, sources = {}, {}
     if raw and camelot(raw) and camelot(raw) != raw:
         changes['key'] = media.initial_key = camelot(raw)
-    need_bpm, need_key = not media.bpm_precise, not raw
-    long_recording = (media.length or 0) > MAX_ANALYSIS_SECONDS
-    note = None
-    if (need_bpm or need_key) and (media.length or 0) > BPM_KEY_MAX_SECONDS:
-        note = 'long-recording'
-    elif need_bpm or need_key:
-        bpm, key = _analyze(path, need_bpm, need_key, cancelled)
-        if bpm:
-            changes['bpm'] = media.bpm_precise = bpm
-            sources['bpm'] = estimate_source('bpm')
-        if key:
-            changes['key'], sources['key'] = key, estimate_source('key')
-            media.initial_key = key
-        if not bpm and not key:
-            note = 'no-confident-estimate'
-    found, found_sources = fill_descriptors(media, catalog, models, lambda: _decode(path, SAMPLE_RATE, cancelled),
-                                            analyze_audio=not long_recording)
+    found, found_sources = fill_descriptors(media, catalog)
     changes.update(found)
     sources.update(found_sources)
+    note = version = None
+    if analyzer is not None:
+        estimate = analyzer.analyze(path, media.length)
+        version = estimate.get('version')
+        length = media.length or 0
+        if length > BPM_KEY_MAX_SECONDS and (not media.bpm_precise or not raw):
+            note = 'long-recording'
+        else:
+            if not media.bpm_precise and estimate.get('bpm'):
+                changes['bpm'] = media.bpm_precise = estimate['bpm']
+                sources['bpm'] = SOURCES['bpm']
+            if not raw and estimate.get('key'):
+                changes['key'] = media.initial_key = estimate['key']
+                sources['key'] = SOURCES['key']
+            if (not media.bpm_precise or not media.initial_key) and not ({'bpm', 'key'} & set(sources)):
+                note = 'no-confident-estimate'
+        if length <= MAX_ANALYSIS_SECONDS:
+            if not genres(media.genres or []) and estimate.get('genre'):
+                set_tag(media, 'genre', estimate['genre'])
+                changes['genre'], sources['genre'] = genres(estimate['genre']), SOURCES['genre']
+            if not unique(split_values(media.mood or [])) and estimate.get('mood'):
+                set_tag(media, 'mood', estimate['mood'])
+                changes['mood'], sources['mood'] = estimate['mood'], SOURCES['mood']
     if changes:
         media.save()
-    return changes, sources, note
+    return changes, sources, note, version

@@ -43,12 +43,10 @@ def test_publish_preserves_sources_tags_and_retry(tmp_path):
     assert [p.name for p in (tmp_path / 'state' / 'ingestion').rglob('working*')] == []
 
 
-def test_missing_analysis_tags_are_written(tmp_path):
+def test_bpm_and_key_are_left_to_the_library_analysis(tmp_path):
     source = audio(tmp_path, bpm=None, key=None)
     result = ingestor(tmp_path).process([source], {}, 'job')[0]
-    assert result['key']
-    assert result['analysis_source']['key'] in {'chroma-profile-correlation-v1', 'essentia-edma-key-estimate'}
-    assert MediaFile(result['path']).initial_key == result['key']
+    assert result['bpm'] is None and result['key'] is None and 'key' not in result['analysis_source']
 
 
 def test_remix_collision_keeps_both_files_and_safe_paths(tmp_path):
@@ -183,7 +181,6 @@ def test_duplicate_does_not_claim_unpublished_analysis(tmp_path):
     pipeline = ingestor(tmp_path)
     messages = []
     prepared = pipeline.prepare([source], {}, 'analysis-duplicate', progress=messages.append)
-    assert prepared[0]['analysis_source']
     result = pipeline.publish(prepared, {}, 'analysis-duplicate')[0]
     assert result['duplicate'] and result['analysis_source'] == {}
     assert result['key'] is None
@@ -245,7 +242,7 @@ def test_soulseek_tags_are_not_rewritten(tmp_path):
     assert 'No album tag. Navidrome will list this under Unknown Album.' in prepared['warnings']
 
 
-def test_existing_keys_become_camelot_and_non_keys_are_estimated(tmp_path):
+def test_existing_keys_become_camelot_and_non_keys_are_dropped(tmp_path):
     valid = audio(tmp_path, key='Ebm')
     junk = audio(tmp_path, name='junk.mp3', title='Other', key='EBM')
     pipeline = ingestor(tmp_path)
@@ -254,19 +251,9 @@ def test_existing_keys_become_camelot_and_non_keys_are_estimated(tmp_path):
     assert MediaFile(normalized['path']).initial_key == '2A'
     estimated = pipeline.prepare([junk], {}, 'junk')[0]
     assert estimated['existing_tags']['key'] == 'EBM'
-    assert estimated['key'] != 'EBM' and estimated['analysis_source'].get('key')
+    assert estimated['key'] is None and not estimated['analysis_source'].get('key')
     assert any('"EBM" is not a musical key' in warning for warning in estimated['warnings'])
     assert MediaFile(str(junk)).initial_key == 'EBM'
-
-
-def test_long_recordings_are_not_analyzed(tmp_path, monkeypatch):
-    monkeypatch.setattr('app.ingestion.BPM_KEY_MAX_SECONDS', 1)
-    monkeypatch.setattr('app.ingestion._analyze', lambda *_: pytest.fail('long recordings must not be analyzed'))
-    source = audio(tmp_path, bpm=None, key=None)
-    prepared = ingestor(tmp_path).prepare([source], {}, 'album-in-one-file')[0]
-    assert prepared['bpm'] is None and prepared['key'] is None
-    assert prepared['analysis_skipped'] == 'long-recording'
-    assert any('Longer than 10 minutes' in warning for warning in prepared['warnings'])
 
 
 def test_json_writes_from_parallel_workers_do_not_collide(tmp_path):
@@ -333,11 +320,15 @@ def test_killed_decoder_is_not_skipped_as_bad_file(tmp_path, monkeypatch):
 
 def test_library_analysis_skips_bpm_and_key_over_limit(tmp_path, monkeypatch):
     import app.library_tags as library_tags
+
+    class Estimates:
+        def analyze(self, path, duration=None):
+            return {'bpm': 128.0, 'key': '8A', 'genre': [], 'mood': [], 'version': 1}
+
     monkeypatch.setattr(library_tags, 'BPM_KEY_MAX_SECONDS', 1)
-    monkeypatch.setattr(library_tags, '_analyze', lambda *_: pytest.fail('BPM/key must not be estimated'))
     source = audio(tmp_path, bpm=None, key=None)
-    changes, sources, note = library_tags.analyze_file(source)
-    assert note == 'long-recording'
+    changes, sources, note, version = library_tags.analyze_file(source, None, Estimates())
+    assert note == 'long-recording' and version == 1
     assert 'bpm' not in changes and 'key' not in changes
 
 

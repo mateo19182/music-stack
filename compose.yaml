@@ -41,6 +41,7 @@ services:
     networks:
     - default
     - lidarr
+    mem_limit: 1g
     restart: unless-stopped
     stop_grace_period: 30s
     healthcheck:
@@ -53,6 +54,27 @@ services:
       interval: 30s
       timeout: 10s
       retries: 3
+  music-analyze:
+    image: music-analyze:0.1.0
+    build: ./analyzer
+    container_name: music-analyze
+    user: 1000:1000
+    environment:
+      TZ: Europe/Madrid
+      # The models load on the first request and unload after this many idle seconds.
+      ANALYZER_IDLE_SECONDS: '300'
+    volumes:
+    - ${ANALYZER_STATE_DIR:-./config/analyzer}:/state
+    - ${MUSIC_DATA_ROOT:-/mnt/data/music-library}/library:/library:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+          - driver: nvidia
+            count: 1
+            capabilities: [gpu]
+    mem_limit: 8g
+    restart: unless-stopped
 networks:
   lidarr:
     external: true
