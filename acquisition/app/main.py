@@ -29,10 +29,8 @@ from .library_tags import analyze_file, needs_analysis, read_tags, spelling_outd
 from .lookup import Catalog
 from .audio_models import models_at
 from .sharing import Sharing
-from .llm_review import Reviewer, ReviewError
 from .review_summary import summarize
 from .review_questions import plans as review_plans_for
-from .review_decider import Decider
 
 log = logging.getLogger("acquisition")
 CONFIG_PATH = Path(os.environ.get("ACQUISITION_CONFIG", "/state/config.json"))
@@ -47,8 +45,6 @@ store = Store(STATE / "acquisition.db")
 stop = threading.Event()
 sharing_changed = threading.Event()
 worker_threads = []
-reviewer = Reviewer(config)
-advice_lock = threading.Lock()
 # Serializes read-modify-write of library file records between the indexer,
 # tag edits and the BPM/key backfill.
 library_lock = threading.RLock()
@@ -120,11 +116,6 @@ class Approval(BaseModel):
 
 class FileChoice(BaseModel):
     file_ids: list[str] | None = Field(default=None, max_length=500)
-
-
-class AutoAdd(BaseModel):
-    search: bool
-    imports: bool = Field(alias="import")
 
 
 class SharingConfig(BaseModel):
@@ -217,15 +208,6 @@ def paused_sources(stages):
 _review_sightings = {}
 
 
-def decide_open_reviews():
-    """At start: reviews from before the review model, or left while it was unreachable."""
-    for job in store.list("jobs", "stage='review'"):
-        try:
-            model_decide(job["id"])
-        except Exception:
-            log.exception("Review model failed for job %s; it stays in Review", job["id"])
-
-
 AGENT_GRACE = 15 * 60   # the agent polls /api/pending; only what it leaves alone reaches Telegram
 
 
@@ -249,7 +231,7 @@ def needs_you_alerts(send=None, clock=time.time):
         if check["status"] == "open" and key not in seen and now_ - since >= AGENT_GRACE:
             messages.append(([key], f"🔐 Soulseek user {check['username']} asks for a human check before sharing:\n"
                                     f"“{str(check.get('message') or '')[:300]}”\nAnswer it in Needs you." + footer))
-    # A job in review for the grace period: automatic adding and the agent had their chance.
+    # A job in review for the grace period: the agent had its chance.
     reviews = {job["id"]: job for job in store.list("jobs", "stage='review'")}
     for id in list(_review_sightings):
         if id not in reviews:
@@ -315,7 +297,6 @@ def soulseek_watcher():
 
 
 match_finder = Finder(config)
-review_decider = Decider(config)
 wishlist = Wishlist(store, config, lambda: Sources(config), lambda candidate, user: enqueue(candidate, user),
                     soulseek_ready=lambda: soulseek_health.ready(), youtube_ready=lambda: config.get("youtube_enabled", True) and _premium["working"] is True,
                     youtube_enabled=lambda: config.get("youtube_enabled", True), finder=match_finder if match_finder.enabled else None)
@@ -871,10 +852,9 @@ def worker(stages=("queued", "process_queued", "publish_queued"), quick_only=Fal
                     progress=100,
                 )
                 try:
-                    later = auto_add(id)
-                    model_decide(later or id)
+                    auto_publish(id)
                 except Exception:
-                    log.exception("Automatic adding failed for job %s; it stays in Review", id)
+                    log.exception("Automatic publication failed for job %s; it stays in Review", id)
             else:
                 prepared = job["prepared"]
                 if job.get("selected_paths") is not None:
@@ -980,54 +960,6 @@ def retire_versions(ingestor, job):
     return replaced
 
 
-def advice_payload(job):
-    view = job_view(job)
-    candidate = job.get("candidate", {})
-    return {"label": view.get("label"), "source": view.get("source"),
-            **{key: candidate.get(key) for key in ("kind", "file_count", "folder_complete", "requested_artist", "requested_title", "requested_album")},
-            "files": [{**file, "duplicate": bool(file.get("duplicate") or file.get("duplicate_file_id") or file.get("duplicate_of"))}
-                      for file in view["files"]]}
-
-
-def queue_advice(job):
-    """Cache advice against its evidence, independently of publication."""
-    payload = advice_payload(job)
-    fingerprint = hashlib.sha256(json.dumps({"model": reviewer.model, "payload": payload}, sort_keys=True, default=str).encode()).hexdigest()
-    advice = job.get("advice", {})
-    if advice.get("fingerprint") == fingerprint and advice.get("status") in {"queued", "running", "complete"}:
-        return advice
-    advice = {"status": "queued", "model": reviewer.model, "fingerprint": fingerprint}
-    store.update_job(job["id"], advice=advice)
-    return advice
-
-
-def advice_worker():
-    while not stop.is_set():
-        job = None
-        if reviewer.configured:
-            with advice_lock:
-                for candidate in store.list("jobs", "stage='review'", order="created_at"):
-                    if not candidate.get("advice"):
-                        queue_advice(candidate)
-                        candidate = store.get("jobs", candidate["id"])
-                    if candidate.get("advice", {}).get("status") == "queued":
-                        job = candidate
-                        store.update_job(job["id"], advice={**job["advice"], "status": "running"})
-                        break
-        if not job:
-            stop.wait(3)
-            continue
-        try:
-            result = reviewer.review(advice_payload(job))
-            advice = {**job["advice"], "status": "complete", "result": result, "updated_at": now()}
-        except Exception as exc:
-            advice = {**job["advice"], "status": "failed", "error": str(exc) if isinstance(exc, ReviewError) else "Review advice failed. You can retry or review manually."}
-        with advice_lock:
-            latest = store.get("jobs", job["id"])
-            if latest and latest["stage"] == "review" and latest.get("advice", {}).get("fingerprint") == job["advice"]["fingerprint"]:
-                store.update_job(job["id"], advice=advice)
-
-
 def ingestion_lanes(count):
     """One worker publishes; extra workers only prepare, so library writes stay serial."""
     count = max(1, min(int(count or 1), 8))
@@ -1048,9 +980,6 @@ async def lifespan(app):
     global worker_threads
     stop.clear()
     store.recover()
-    for job in store.list("jobs", "stage='review'"):
-        if job.get("advice", {}).get("status") == "running":
-            store.update_job(job["id"], advice={**job["advice"], "status": "queued"})
     Ingestor(config)
     index_library()
     worker_threads = [
@@ -1067,14 +996,11 @@ async def lifespan(app):
     worker_threads.append(threading.Thread(target=soulseek_watcher, name="soulseek-watcher", daemon=True))
     if config.get("wishlist_enabled", True):
         worker_threads.append(threading.Thread(target=wishlist_worker, name="wishlist", daemon=True))
-    worker_threads.append(threading.Thread(target=advice_worker, name="advice-worker", daemon=True))
     worker_threads.append(threading.Thread(target=library_index_worker, name="library-index", daemon=True))
     if config.get("analysis_hour", 4) is not None:
         worker_threads.append(threading.Thread(target=analysis_scheduler, name="analysis-scheduler", daemon=True))
     for thread in worker_threads:
         thread.start()
-    # A one-off pass, not a worker: health counts only threads that run for good.
-    threading.Thread(target=decide_open_reviews, name="review-model", daemon=True).start()
     yield
     stop.set()
     for thread in worker_threads:
@@ -1498,20 +1424,6 @@ def get_job(id: str, user=Depends(check_user)):
     return job_view(owned_job(id, user))
 
 
-@app.post("/api/jobs/{id}/advice")
-def request_advice(id: str, user=Depends(check_user)):
-    job = owned_job(id, user)
-    if job["stage"] != "review":
-        raise HTTPException(409, "Job is not awaiting review")
-    if not reviewer.configured:
-        raise HTTPException(503, "AI review advice is not configured")
-    with advice_lock:
-        latest = owned_job(id, user)
-        if latest["stage"] != "review":
-            raise HTTPException(409, "Job is not awaiting review")
-        return {"advice": queue_advice(latest), "manual_approval_required": True}
-
-
 @app.get("/api/review")
 def review(user=Depends(check_user)):
     records = store.list(
@@ -1520,8 +1432,7 @@ def review(user=Depends(check_user)):
         () if user["isAdmin"] else (user["username"],),
         order="created_at",
     )
-    return {"jobs": [job_view(j) for j in records], "reviewer": {"configured": reviewer.configured,
-            "model": reviewer.model, "manual_approval_required": True}}
+    return {"jobs": [job_view(j) for j in records]}
 
 
 @app.post("/api/jobs/{id}/cancel")
@@ -1797,35 +1708,6 @@ def undo(id: str, body: FileChoice, user=Depends(check_user)):
     return {"ok": True, "review_job_id": review_id, "restored": len(restored)}
 
 
-AUTO_ADD = STATE / "auto-add.json"
-
-
-def auto_add_settings(username):
-    try:
-        saved = json.loads(AUTO_ADD.read_text()).get(username, {})
-    except (OSError, ValueError):
-        saved = {}
-    return {"search": bool(saved.get("search")), "import": bool(saved.get("import"))}
-
-
-@app.get("/api/settings/auto-add")
-def get_auto_add(user=Depends(check_user)):
-    return auto_add_settings(user["username"])
-
-
-@app.post("/api/settings/auto-add")
-def set_auto_add(body: AutoAdd, user=Depends(check_user)):
-    # Turning this on is the owner's standing approval; agents can never change it.
-    require_manual(user)
-    try:
-        saved = json.loads(AUTO_ADD.read_text())
-    except (OSError, ValueError):
-        saved = {}
-    saved[user["username"]] = {"search": body.search, "import": body.imports}
-    write_json(AUTO_ADD, saved)
-    return auto_add_settings(user["username"])
-
-
 def write_json(path, data):
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(data, indent=2))
@@ -1877,58 +1759,41 @@ def list_users(user=Depends(check_user)):
         requests = dict(db.execute("SELECT owner, COUNT(*) FROM wishlist WHERE json_extract(data,'$.status')!='suggested' GROUP BY owner"))
         reviews = dict(db.execute("SELECT owner, COUNT(*) FROM jobs WHERE stage='review' GROUP BY owner"))
     return {"navidrome_url": navidrome_public_url(), "users": [
-        {**a, "access": a["is_admin"] or bool(access.get(a["username"])), "auto_add": auto_add_settings(a["username"]),
-         "requests": requests.get(a["username"], 0), "reviews": reviews.get(a["username"], 0)} for a in accounts]}
+        {**a, "access": a["is_admin"] or bool(access.get(a["username"])), "requests": requests.get(a["username"], 0), "reviews": reviews.get(a["username"], 0)} for a in accounts]}
 
 
 class UserSettings(BaseModel):
-    access: bool | None = None
-    search: bool | None = None
-    imports: bool | None = Field(default=None, alias="import")
+    access: bool
 
 
 @app.post("/api/users/{username}")
 def update_user(username: str, body: UserSettings, user=Depends(check_user)):
-    """Who may use Acquire, and each user's automatic adding. Only the owner, never an agent."""
+    """Who may use Acquire. Only the owner, never an agent."""
     require_admin(user)
     require_manual(user)
     account = next((a for a in navidrome_users() if a["username"] == username), None)
     if not account:
         raise HTTPException(404, "No such Navidrome user")
-    if body.access is not None:
-        if account["is_admin"]:
-            raise HTTPException(400, "Navidrome admins always have access")
-        access = acquire_access()
-        access[username] = body.access
-        write_json(ACCESS, access)
-    if body.search is not None or body.imports is not None:
-        try:
-            saved = json.loads(AUTO_ADD.read_text())
-        except (OSError, ValueError):
-            saved = {}
-        current = auto_add_settings(username)
-        saved[username] = {"search": current["search"] if body.search is None else body.search,
-                           "import": current["import"] if body.imports is None else body.imports}
-        write_json(AUTO_ADD, saved)
-    return {"username": username, "access": account["is_admin"] or bool(acquire_access().get(username)),
-            "auto_add": auto_add_settings(username)}
+    if account["is_admin"]:
+        raise HTTPException(400, "Navidrome admins always have access")
+    access = acquire_access()
+    access[username] = body.access
+    write_json(ACCESS, access)
+    return {"username": username, "access": account["is_admin"] or bool(acquire_access().get(username))}
 
 
-def auto_add(id):
-    """Publish the tracks of a fresh review that need no decision, if the owner turned that on.
-
-    Identical copies and equal or worse copies of library tracks are left out; clearly
-    better copies replace them; tracks with questions stay in Review.
-    """
+def auto_publish(id):
+    """Publish a fresh download. Identical copies and equal or worse copies of library tracks are
+    left out, clearly better copies replace them, and a version that may differ is added alongside.
+    Only a track that may not be the one asked for (another artist or title) stays in Review."""
     job = store.get("jobs", id)
     if not job or job["stage"] != "review":
         return None
-    if not auto_add_settings(job["owner"])["import" if job.get("source") == "existing" else "search"]:
-        return None
     records = store.list("files", "job_id=? AND published=0", (id,))
     plans = review_plans(records)
-    selected = {i for i, p in plans.items() if p["action"] in {"add", "replace"}}
-    later = {i for i, p in plans.items() if p["action"] == "ask"}
+    later = {i for i, p in plans.items()
+             if p["action"] == "ask" and any(q["kind"] == "mismatch" for q in p["questions"])}
+    selected = {i for i, p in plans.items() if p["action"] in {"add", "replace", "ask"}} - later
     if not selected:
         if not later:
             store.transition_job(id, {"review"}, "rejected", detail="Nothing new: every track is already in your library",
@@ -1937,59 +1802,13 @@ def auto_add(id):
     replace = {r["path"]: [v["path"] for v in plans[r["id"]]["replace"] if v.get("path")]
                for r in records if plans[r["id"]]["action"] == "replace"}
     return publish_selection(job, records, selected, later, {}, "auto", replace,
-                             detail="Added automatically; nothing needed checking")
+                             detail="Added automatically")
 
 
 def review_plans(records):
     return review_plans_for([{**r, "possible_duplicates": [
         {**v, "replaceable": Path(v["path"]).resolve().is_relative_to(LIBRARY)} if v.get("path") else v
         for v in r.get("possible_duplicates", [])]} for r in records])
-
-
-def model_decide(id):
-    """The review model answers what automatic adding left open; only what it is unsure of stays
-    in Review. Same owner setting as automatic adding; each job is asked once."""
-    job = store.get("jobs", id)
-    if not job or job["stage"] != "review" or job.get("model_decisions") is not None or not review_decider.enabled:
-        return None
-    if not auto_add_settings(job["owner"])["import" if job.get("source") == "existing" else "search"]:
-        return None
-    records = store.list("files", "job_id=? AND published=0", (id,))
-    plans = review_plans(records)
-    if not records or any(p["action"] != "ask" for p in plans.values()):
-        return None   # automatic adding settles those first
-    decisions = review_decider.decide(job, records, plans)
-    if decisions is None:
-        return None   # the model could not be asked: the owner decides
-    by_id = {r["id"]: r for r in records}
-    replace = {}
-    for file_id, decision in decisions.items():
-        if decision["action"] == "replace":
-            paths = [v["path"] for v in decision["replace"]
-                     if v.get("path") and Path(v["path"]).resolve().is_relative_to(LIBRARY)]
-            if paths:
-                replace[by_id[file_id]["path"]] = paths
-            else:
-                decision.update(action="unsure", reason="Only library copies can be replaced. " + decision["reason"])
-    job["model_decisions"] = {i: {"action": d["action"], "reason": d["reason"]} for i, d in decisions.items()}
-    store.update_job(id, model_decisions=job["model_decisions"])
-    selected = {i for i, d in decisions.items() if d["action"] in {"add", "replace"}}
-    later = {i for i, d in decisions.items() if d["action"] == "unsure"}
-    said = lambda ids: "; ".join(f"{by_id[i].get('title') or Path(by_id[i]['path']).name}: {decisions[i]['reason']}"
-                                 for i in ids)[:600]
-    unsure = "The review model was unsure: " + said(later)
-    if not selected:
-        if later:
-            store.update_job(id, detail=unsure)
-        else:
-            store.transition_job(id, {"review"}, "rejected", detail="Skipped by the review model: " + said(decisions),
-                                 auto_skipped=True)
-        return None
-    later_id = publish_selection(job, records, selected, later, {}, f"model:{review_decider.model}", replace,
-                                 detail="Decided by the review model: " + said(selected))
-    if later_id:
-        store.update_job(later_id, detail=unsure)
-    return later_id
 
 
 def discard_download(job):

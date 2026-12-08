@@ -28,10 +28,6 @@ def summarize(job, files, per_track=True):
     mixed = job.get('source') == 'existing' and candidate.get('kind') != 'album' and len(files) > 1 and (
         len(releases) > 1 or not next(iter(releases))[1])
     album = candidate.get('kind') == 'album' or (len(files) > 1 and not mixed)
-    advice = job.get('advice') or {}
-    result = advice.get('result') if advice.get('status') == 'complete' else {}
-    result = result or {}
-    by_id = {entry.get('id'): entry for entry in result.get('files', [])}
     duplicate_count = sum(bool(f.get('duplicate') or f.get('duplicate_of')) for f in files)
     if duplicate_count and per_track:
         concerns.append(f'{duplicate_count} identical track(s) already in the library. Adding them reuses the existing audio and tags.')
@@ -40,15 +36,12 @@ def summarize(job, files, per_track=True):
         concerns.append(f'{possible} track(s) have another library version. Compare the recordings.')
     warnings = []
     for file in files:
-        innocuous = set(by_id.get(file.get('id'), {}).get('innocuous_warnings', []))
-        warnings.extend(w for w in file.get('warnings', []) if w not in innocuous)
+        warnings.extend(file.get('warnings', []))
         for field in ('artist', 'title') if per_track else ():
             if not str((file.get('proposed') or {}).get(field) or file.get(field) or '').strip():
                 concerns.append(f'Missing {field} on {file.get("title") or file.get("filename") or "a track"}.')
     if warnings and per_track:
         concerns.append(f'{len(warnings)} metadata concern(s). Check the affected tracks below.')
-    if result.get('status') == 'check':
-        concerns.append(result.get('summary') or 'AI advice suggests checking the metadata.')
     completeness = None
     if len(files) == 1 and (files[0].get('duration') or 0) > 1200:
         concerns.append('This is one recording longer than 20 minutes. Confirm you want a single long track, rather than separate album tracks.')

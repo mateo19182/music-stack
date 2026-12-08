@@ -1,7 +1,7 @@
 """What happens to each prepared track, and the decisions that still need a person.
 
-A track with no questions can be added without review when its owner turned
-automatic adding on. Identical copies and equal or worse copies of a recording
+Downloads are published automatically (main.auto_publish); only a mismatch with
+the request waits for a person. Identical copies and equal or worse copies of a recording
 already in the library are skipped; clearly better copies replace it. A song a
 download holds twice keeps only its best copy.
 """

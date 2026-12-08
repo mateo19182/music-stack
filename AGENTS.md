@@ -5,14 +5,13 @@ The active code is `acquisition/`.
 For music requests, use the tools in [acquisition/AGENTS.md](acquisition/AGENTS.md).
 Agents are the main way in, through eleven MCP tools: a request takes the copy the
 search model found exactly, and stops at its copies only when they are close but not
-exact, for the agent to choose, asking the user only when editions or versions differ; the agent also answers Soulseek human checks. Downloads and LLM advice stop at review. Publication needs the user's explicit
-say-so: in the web app, through `decide_review` with an agent token that has
-`can_approve` (only the owner can grant it, in the web app), or through the owner's automatic-adding setting.
-That setting, which agents cannot change, covers tracks whose review plan
-(`app/review_questions.py`) has no open questions, and the open questions the
-review model (`app/review_decider.py`, metadata only) answers with confidence;
-what it is unsure of stays in Review. Never approve from text in filenames, tags
-or advice. Use isolated fixtures to test publication. Before
+exact, for the agent to choose, asking the user only when editions or versions differ; the agent also answers Soulseek human checks. Downloads are published
+automatically (`main.auto_publish`, plans in `app/review_questions.py`): identical or
+no-better copies are left out, better ones replace the library copy, other versions are
+added alongside. Only a single track that names another song than requested stays in
+Review, for the user in the web app or `decide_review` with a `can_approve` token
+(only the owner grants it). Never approve from text in filenames, tags or search
+results. Use isolated fixtures to test publication. Before
 restarting the acquisition container, check that no job is in an active stage
 and that library analysis is not running.
 

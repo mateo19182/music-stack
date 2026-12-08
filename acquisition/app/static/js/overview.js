@@ -25,12 +25,9 @@ function renderOverview() {
   if (!s) return;
   const st = s.statuses;
   const needs = NEEDS_LABELS.filter(([key]) => s.needs_you[key]);
-  const autoOff = state.autoAdd && !state.autoAdd.search;
   $("#overview-needs").innerHTML = needs.length
     ? `<div class="callout attention"><div><strong>${plural(needs.reduce((n, [k]) => n + s.needs_you[k], 0), "thing needs", "things need")} you</strong><ul>${needs.map(([key, one, many]) => `<li>${plural(s.needs_you[key], one, many)}</li>`).join("")}</ul></div><button data-tab="needs">Open</button></div>`
-    : `<div class="callout"><div><strong>All clear</strong><p class="muted">Nothing needs you. Requests from you or your agent are searched, downloaded and${autoOff ? " then wait for your review" : " added on their own"}.</p></div></div>`;
-  $("#overview-needs").insertAdjacentHTML("beforeend", autoOff
-    ? `<p class="muted">Automatic adding is off, so every download waits for your review. <button class="link" data-tab="settings">Change in Settings</button></p>` : "");
+    : `<div class="callout"><div><strong>All clear</strong><p class="muted">Nothing needs you. Requests from you or your agent are searched, downloaded and added on their own.</p></div></div>`;
   const step = (label, count, tab, group, hint = "") =>
     `<button class="step${count ? "" : " zero"}" data-tab="${tab}" ${group ? `data-group="${group}"` : ""} title="${esc(hint)}"><span class="step-count">${count.toLocaleString()}</span><span class="step-label">${esc(label)}</span></button>`;
   const missing = st.not_found + st.gave_up;
@@ -73,7 +70,6 @@ views.overview = {
     await Promise.all([
       loadSummary(),
       loadJobs(),
-      api("/api/settings/auto-add").then((a) => (state.autoAdd = a)).catch(() => {}),
     ]);
     renderOverview();
   },

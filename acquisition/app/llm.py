@@ -1,4 +1,4 @@
-"""One OpenAI-compatible endpoint for every model call: matching, the review decider and advice.
+"""One OpenAI-compatible endpoint for every model call (matching).
 
 Defaults to the owner's cliproxy (Claude Haiku). `llm_base_url`, `llm_api_key` and the per-use
 model settings in config override it; nothing here is provider-specific beyond the Chat

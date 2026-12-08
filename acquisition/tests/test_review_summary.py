@@ -38,14 +38,11 @@ def test_source_counts_and_mixed_editions():
     assert any('Mixed recording-version' in c for c in summary['concerns'])
 
 
-def test_ai_cannot_hide_duplicate_or_album_gaps():
-    job = {'candidate': {'kind': 'album'}, 'advice': {'status': 'complete', 'result': {
-        'status': 'looks_fine', 'files': [{'id': '1', 'innocuous_warnings': ['Minor note']}]}}}
-    summary = summarize(job, [track(1, duplicate=True, warnings=['Minor note']), track(3)])
+def test_duplicate_and_album_gaps_need_a_check():
+    summary = summarize({'candidate': {'kind': 'album'}}, [track(1, duplicate=True), track(3)])
     assert summary['status'] == 'check'
     assert any('identical' in c for c in summary['concerns'])
     assert any('missing track numbers 2' in c for c in summary['concerns'])
-    assert not any('metadata concern' in c for c in summary['concerns'])
 
 
 def test_track_review_missing_identity_and_possible_duplicate():

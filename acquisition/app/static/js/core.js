@@ -25,7 +25,6 @@ const state = {
   libraryFiles: {},
   analysisRunning: false,
   reviewSignature: "",
-  reviewerConfigured: false,
   queuedCandidates: new Set(),
 };
 const esc = (v) =>

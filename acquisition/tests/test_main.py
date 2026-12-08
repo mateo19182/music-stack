@@ -690,35 +690,30 @@ def tone(path, seconds=3):
     return path
 
 
-def test_auto_add_publishes_only_tracks_without_questions(backend, monkeypatch):
+def test_auto_publish_adds_everything_but_a_track_that_may_be_another_song(backend, monkeypatch):
     main, client = backend
     signin(main, client, monkeypatch)
-    assert client.get("/api/settings/auto-add").json() == {"search": False, "import": False}
-    candidate = {"source": "soulseek", "requested_artist": "Artist"}
-    main.store.put("jobs", "auto", {"candidate": candidate, "source": "soulseek", "label": "Album", "prepared": []},
-                   owner="mateo", stage="review", created_at="2026-01-01")
-    for id, title in (("clean", "Song"), ("unnamed", "")):
-        path = main.STATE / f"{id}.mp3"
-        path.write_bytes(b"audio")
-        main.store.put("files", id, {"artist": "Artist", "title": title, "candidate": candidate},
-                       job_id="auto", owner="mateo", published=0, path=str(path))
-    assert main.auto_add("auto") is None  # Off by default.
-    assert client.post("/api/settings/auto-add", json={"search": True, "import": False}).json() == {"search": True, "import": False}
-    later = main.auto_add("auto")
-    job = main.store.get("jobs", "auto")
+    candidate = {"source": "soulseek", "requested_artist": "Artist", "requested_title": "Song"}
+    for job, files in (("album", (("clean", "Song"), ("unnamed", ""))), ("single", (("other", "Different Thing"),))):
+        main.store.put("jobs", job, {"candidate": candidate, "source": "soulseek", "label": "Song", "prepared": []},
+                       owner="mateo", stage="review", created_at="2026-01-01")
+        for id, title in files:
+            path = main.STATE / f"{id}.mp3"
+            path.write_bytes(b"audio")
+            main.store.put("files", id, {"artist": "Artist", "title": title, "candidate": candidate},
+                           job_id=job, owner="mateo", published=0, path=str(path))
+        main.auto_publish(job)
+    job = main.store.get("jobs", "album")
     assert job["stage"] == "publish_queued" and job["approved_by"] == "auto"
-    assert job["selected_paths"] == [str(main.STATE / "clean.mp3")]
+    assert sorted(job["selected_paths"]) == [str(main.STATE / "clean.mp3"), str(main.STATE / "unnamed.mp3")]
     review = client.get("/api/review").json()["jobs"]
-    assert [j["id"] for j in review] == [later]
-    assert review[0]["files"][0]["plan"]["questions"] == [{"kind": "missing", "fields": ["title"]}]
-    assert client.post(f"/api/jobs/{later}/skip", json={"file_ids": ["unnamed"]}).json() == {"ok": True}
-    assert main.store.get("jobs", later)["stage"] == "rejected"
+    assert [j["id"] for j in review] == ["single"]
+    assert review[0]["files"][0]["plan"]["questions"][0]["kind"] == "mismatch"
 
 
 def test_a_download_with_nothing_new_is_marked_as_already_had(backend, monkeypatch):
     main, client = backend
     signin(main, client, monkeypatch)
-    client.post("/api/settings/auto-add", json={"search": True, "import": False})
     candidate = {"source": "soulseek", "requested_artist": "Artist"}
     main.store.put("jobs", "had", {"candidate": candidate, "source": "soulseek", "label": "Song", "prepared": []},
                    owner="mateo", stage="review", created_at="2026-01-01")
@@ -726,7 +721,7 @@ def test_a_download_with_nothing_new_is_marked_as_already_had(backend, monkeypat
     path.write_bytes(b"audio")
     main.store.put("files", "had", {"artist": "Artist", "title": "Song", "candidate": candidate, "duplicate_path": "/library/x.mp3"},
                    job_id="had", owner="mateo", published=0, path=str(path))
-    assert main.auto_add("had") is None
+    assert main.auto_publish("had") is None
     job = main.store.get("jobs", "had")
     assert job["stage"] == "rejected" and job["already_had"] is True
 
@@ -743,47 +738,6 @@ def test_library_duplicates_lists_each_song_held_twice_best_copy_first(backend, 
                        owner="mateo", published=1, path=str(path))
     data = client.get("/api/library/duplicates").json()
     assert data["extra"] == 1 and [[f["id"] for f in g] for g in data["groups"]] == [["flac", "lossy"]]
-
-
-def test_the_review_model_decides_open_questions_and_leaves_only_its_doubts(backend, monkeypatch):
-    main, client = backend
-    signin(main, client, monkeypatch)
-    client.post("/api/settings/auto-add", json={"search": True, "import": False})
-    old = main.LIBRARY / "Overmono" / "Good Lies" / "Good Lies.mp3"
-    old.parent.mkdir(parents=True, exist_ok=True)
-    old.write_bytes(b"old")
-    candidate = {"source": "soulseek", "requested_artist": "Overmono", "requested_album": "Good Lies"}
-    main.store.put("jobs", "open", {"candidate": candidate, "source": "soulseek", "label": "Good Lies", "prepared": []},
-                   owner="mateo", stage="review", created_at="2026-01-01")
-    # Library copies without an album tag: whether they are the same recording stays open.
-    library = {"artist": "Overmono", "title": "Good Lies", "album": "", "format": "MP3", "bitrate": 320,
-               "duration": 226, "path": str(old)}
-    for id, title, duration in (("edit", "Good Lies", 160), ("vague", "Calling Out", 300), ("inst", "Is U (Instrumental)", 200)):
-        path = main.STATE / f"{id}.flac"
-        path.write_bytes(b"audio")
-        main.store.put("files", id, {"artist": "Overmono", "title": title, "album": "Good Lies", "format": "FLAC",
-                                     "bitrate": 900, "duration": duration, "candidate": candidate,
-                                     "possible_duplicates": [{**library, "title": title}]},
-                       job_id="open", owner="mateo", published=0, path=str(path))
-    asked = []
-
-    def decide(job, records, plans):
-        asked.append(sorted(r["id"] for r in records))
-        return {"edit": {"action": "replace", "replace": [library], "reason": "same recording, lossless"},
-                "vague": {"action": "unsure", "replace": [], "reason": "two versions fit"},
-                "inst": {"action": "skip", "replace": [], "reason": "an instrumental"}}
-
-    monkeypatch.setattr(main, "review_decider", SimpleNamespace(enabled=True, model="test-model", decide=decide))
-    later = main.model_decide("open")
-    job = main.store.get("jobs", "open")
-    assert job["stage"] == "publish_queued" and job["approved_by"] == "model:test-model"
-    assert job["selected_paths"] == [str(main.STATE / "edit.flac")]
-    assert job["replace"] == {str(main.STATE / "edit.flac"): [str(old)]}
-    left = main.store.get("jobs", later)
-    assert left["stage"] == "review" and "two versions fit" in left["detail"]
-    assert [r["id"] for r in main.store.list("files", "job_id=?", (later,))] == ["vague"]
-    # Each review is asked once: what the model was unsure of is the owner's.
-    assert main.model_decide(later) is None and asked == [["edit", "inst", "vague"]]
 
 
 def test_undo_returns_tracks_to_review_and_restores_replaced_versions(backend, monkeypatch):
@@ -1504,7 +1458,7 @@ def test_only_admins_and_allowed_users_can_use_acquire(backend, monkeypatch):
     assert client.get("/api/me").status_code == 200   # admins always
 
 
-def test_admins_manage_who_uses_acquire_and_their_automatic_adding(backend, monkeypatch):
+def test_admins_manage_who_uses_acquire(backend, monkeypatch):
     main, client = backend
     navidrome_accounts(main, ("mateo", "Mateo", 1, "2026-11-02"), ("paulo", "Paulo", 0, "2026-10-18"), ("pedro", "Pedro", 0, None))
     main.wishlist.add("paulo", "Artist", "Album", "Requests")
@@ -1513,9 +1467,7 @@ def test_admins_manage_who_uses_acquire_and_their_automatic_adding(backend, monk
     users = {u["username"]: u for u in client.get("/api/users").json()["users"]}
     assert [users[n]["access"] for n in ("mateo", "paulo", "pedro")] == [True, True, False]
     assert (users["paulo"]["requests"], users["paulo"]["reviews"], users["mateo"]["is_admin"]) == (1, 1, True)
-    assert client.post("/api/users/pedro", json={"access": True, "search": True}).json() == {
-        "username": "pedro", "access": True, "auto_add": {"search": True, "import": False}}
-    assert main.auto_add_settings("pedro") == {"search": True, "import": False}
+    assert client.post("/api/users/pedro", json={"access": True}).json() == {"username": "pedro", "access": True}
     assert client.post("/api/users/mateo", json={"access": False}).status_code == 400
     assert client.post("/api/users/nobody", json={"access": True}).status_code == 404
     agent = {"Authorization": "Bearer " + main.mint_agent("mateo", "hermes", True, "owner")["token"]}
