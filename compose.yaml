@@ -34,8 +34,6 @@ services:
     - ${MUSIC_DATA_ROOT:-/mnt/data/music-library}/incoming/acquisition:/staging
     - ${MUSIC_DATA_ROOT:-/mnt/data/music-library}/downloads/slskd:/downloads/slskd:ro
     - ${MUSIC_DATA_ROOT:-/mnt/data/music-library}/downloads/torrents:/downloads/torrents:ro
-    # Concert worker report (latest.json); a directory mount so atomic report replacement is seen.
-    - ${CONCERTS_STATE_DIR:-./state/concerts}:/concerts:ro
     ports:
     - 127.0.0.1:4534:4534
     networks:

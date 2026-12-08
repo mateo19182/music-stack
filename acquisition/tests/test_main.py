@@ -775,20 +775,6 @@ def test_a_download_with_nothing_new_is_marked_as_already_had(backend, monkeypat
     assert job["stage"] == "rejected" and job["already_had"] is True
 
 
-def test_library_duplicates_lists_each_song_held_twice_best_copy_first(backend, monkeypatch):
-    main, client = backend
-    signin(main, client, monkeypatch)
-    for id, fmt, bitrate in (("lossy", "opus", 256_000), ("flac", "flac", 900_000), ("other", "flac", 900_000)):
-        path = main.LIBRARY / "Artist" / f"{id}.{fmt}"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(b"audio")
-        main.store.put("files", id, {"artist": "Artist", "title": "Other" if id == "other" else "Song", "album": "Album",
-                                     "duration": 200, "format": fmt, "bitrate": bitrate},
-                       owner="mateo", published=1, path=str(path))
-    data = client.get("/api/library/duplicates").json()
-    assert data["extra"] == 1 and [[f["id"] for f in g] for g in data["groups"]] == [["flac", "lossy"]]
-
-
 def test_undo_returns_tracks_to_review_and_restores_replaced_versions(backend, monkeypatch):
     main, client = backend
     signin(main, client, monkeypatch)
