@@ -1,7 +1,6 @@
 async function loadReview() {
   const data = await api("/api/review");
   state.reviews = data.jobs || [];
-  state.reviewerConfigured = !!data.reviewer?.configured;
   const signature = JSON.stringify(state.reviews);
   if (
     document.activeElement?.closest("#reviews") ||
@@ -83,8 +82,7 @@ function catalogRecommendation(value) {
     }[String(value || "").toLowerCase()] || "weak match"
   );
 }
-function trackReview(file, advice) {
-  const innocuous = new Set(advice?.innocuous_warnings || []);
+function trackReview(file) {
   const warnings = file.warnings || [];
   if (file.plan) {
     // The server decides what is automatic; only its questions need a person.
@@ -98,8 +96,7 @@ function trackReview(file, advice) {
       notes: warnings,
     };
   }
-  const reasons = warnings.filter((warning) => !innocuous.has(warning));
-  if (advice?.status === "check" && advice.reason) reasons.push(advice.reason);
+  const reasons = [...warnings];
   if (file.possible_duplicates?.length)
     reasons.push("A different version is already in your library. Compare them below.");
   for (const name of ["artist", "title"])
@@ -108,10 +105,10 @@ function trackReview(file, advice) {
   return {
     status: duplicate ? "duplicate" : reasons.length ? "check" : "ready",
     reasons,
-    notes: warnings.filter((warning) => innocuous.has(warning)),
+    notes: [],
   };
 }
-function fieldSuggestions(file, advice, name) {
+function fieldSuggestions(file, name) {
   const current = reviewValue(file, name);
   const found = [];
   const add = (value, source) => {
@@ -119,8 +116,6 @@ function fieldSuggestions(file, advice, name) {
     if (value && value !== current && !found.some((s) => s.value === value))
       found.push({ value, source });
   };
-  if (["artist", "title", "album", "genre"].includes(name))
-    add(advice?.suggested_tags?.[name], "AI advice");
   if (name === "artist" || name === "title")
     for (const match of (file.catalog_matches || []).slice(0, 3))
       add(match[name], `MusicBrainz, ${catalogRecommendation(match.recommendation)}`);
@@ -129,12 +124,11 @@ function fieldSuggestions(file, advice, name) {
 function playButton(id, title, artist, label = "▶ Play") {
   return `<button type="button" class="quiet play" data-preview="${esc(id)}" data-title="${esc(title)}" data-artist="${esc(artist || "")}">${label}</button>`;
 }
-function reviewField(file, advice, name, originals) {
+function reviewField(file, name, originals) {
   const old = tagValue(originals[name]);
   const value = reviewValue(file, name);
   return `<div class="review-field"><label>${tagLabel(name)}<span class="field-input"><input data-field="${name}" data-original="${esc(old)}" value="${esc(value)}" ${tagInputAttributes(name)} class="${old !== value ? "changed" : ""}" aria-label="${esc(tagLabel(name))} for ${esc(file.title || "track")}"><button type="button" class="reset-field" data-reset-field title="Restore the file's original value: ${esc(old || "empty")}" aria-label="Restore original ${esc(name)}" ${old === value ? "hidden" : ""}>↺</button></span></label>${fieldSuggestions(
     file,
-    advice,
     name,
   )
     .map(
@@ -211,9 +205,7 @@ function sortTracks(files) {
 function renderReviewJob(job) {
   const files = sortTracks([...(job.files || [])]);
   const multi = files.length > 1;
-  const adviceFor = (file) =>
-    job.advice?.result?.files?.find((entry) => entry.id === file.id);
-  const reviews = Object.fromEntries(files.map((file) => [file.id, trackReview(file, adviceFor(file))]));
+  const reviews = Object.fromEntries(files.map((file) => [file.id, trackReview(file)]));
   const counts = { check: 0, ready: 0, duplicate: 0 };
   for (const review of Object.values(reviews)) counts[review.status]++;
   const summary = job.review_summary;
@@ -238,7 +230,7 @@ function renderReviewJob(job) {
         ? `<div class="group-head"><strong>${esc(group.heading)}</strong><span class="muted">${groupFiles.length} track${groupFiles.length === 1 ? "" : "s"}</span><button type="button" class="quiet" data-add-group>Add these</button></div>`
         : "";
       return `<div class="review-group" data-group="${esc(group.key)}">${head}${fields}${groupFiles
-        .map((file) => renderReviewFile(file, index++, adviceFor(file), reviews[file.id], multi, big))
+        .map((file) => renderReviewFile(file, index++, reviews[file.id], multi, big))
         .join("")}</div>`;
     })
     .join("");
@@ -257,34 +249,17 @@ function renderReviewJob(job) {
       : "";
   const [origin, ...details] = jobOrigin(job);
   const link = job.request?.source_url ? ` <a href="${safeLink(job.request.source_url)}" target="_blank" rel="noopener">Open source ↗</a>` : "";
-  return `<article class="card review-card" data-review-job="${esc(job.id)}" data-default-filter="${esc(filter)}"><details class="review-disclosure" ${open ? "open" : ""}><summary><span class="review-title"><strong>${esc(jobTitle(job))}</strong><span class="muted">${esc([origin, ...details, `${files.length} track${multi ? "s" : ""}`].join(" · "))}${link}</span></span>${adviceBadge(job)}<span class="status status-${status}">${status === "check" ? (counts.check ? `${counts.check} need${counts.check === 1 ? "s" : ""} you` : "Check") : "Ready"}</span></summary>${renderConcerns(job, summary)}${filters}<div class="track-list">${groupHtml}</div><div class="review-bar"><label class="checkbox" ${multi ? "" : "hidden"}><input type="checkbox" data-select-all>Include all</label><span class="muted" data-selected-count></span><details class="more-actions"><summary aria-label="More review actions">⋯</summary><div><button class="quiet" data-approve="${esc(job.id)}" data-keep="true">Add with original tags</button>${adviceAction(job)}</div></details>${job.request?.wishlist_id
+  return `<article class="card review-card" data-review-job="${esc(job.id)}" data-default-filter="${esc(filter)}"><details class="review-disclosure" ${open ? "open" : ""}><summary><span class="review-title"><strong>${esc(jobTitle(job))}</strong><span class="muted">${esc([origin, ...details, `${files.length} track${multi ? "s" : ""}`].join(" · "))}${link}</span></span><span class="status status-${status}">${status === "check" ? (counts.check ? `${counts.check} need${counts.check === 1 ? "s" : ""} you` : "Check") : "Ready"}</span></summary>${renderConcerns(job, summary)}${filters}<div class="track-list">${groupHtml}</div><div class="review-bar"><label class="checkbox" ${multi ? "" : "hidden"}><input type="checkbox" data-select-all>Include all</label><span class="muted" data-selected-count></span><details class="more-actions"><summary aria-label="More review actions">⋯</summary><div><button class="quiet" data-approve="${esc(job.id)}" data-keep="true">Add with original tags</button></div></details>${job.request?.wishlist_id
     ? `<button class="quiet" data-reject="${esc(job.id)}" data-stop="true" title="Nothing is added, and its request stops: nothing else is downloaded for it.">Reject and stop</button><button class="quiet" data-reject="${esc(job.id)}" title="Nothing is added; its request tries its next copy.">Reject, try another copy</button>`
     : `<button class="quiet" data-reject="${esc(job.id)}" title="Nothing is added. The download is kept privately.">Reject</button>`}${multi && counts.check && counts.ready ? `<button class="quiet" data-add-ready>Add ready</button>` : ""}<button data-approve="${esc(job.id)}">Add</button></div></details></article>`;
-}
-function adviceBadge(job) {
-  const advice = job.advice;
-  if (advice?.status === "complete")
-    return `<span class="ai-badge" title="${esc(advice.result?.summary || "")}">AI: ${esc({ looks_fine: "looks fine", check: "check", skip_duplicate: "already in library" }[advice.result?.status] || "done")}</span>`;
-  if (advice?.status === "queued" || advice?.status === "running")
-    return '<span class="ai-badge" role="status">AI checking…</span>';
-  if (advice?.status === "failed")
-    return `<span class="ai-badge" title="${esc(advice.error || "")}">AI unavailable</span>`;
-  return "";
-}
-function adviceAction(job) {
-  const status = job.advice?.status;
-  if (!state.reviewerConfigured || status === "queued" || status === "running")
-    return "";
-  return `<button class="quiet" data-request-advice="${esc(job.id)}">${status === "failed" ? "Retry AI advice" : status === "complete" ? "Ask AI again" : "Ask AI to check"}</button>`;
 }
 function renderConcerns(job, summary) {
   const items = summary?.concerns || [];
   const notes = [summary?.completeness, ...(summary?.notes || [])].filter(Boolean);
-  const advice = job.advice?.status === "complete" && job.advice.result?.status !== "check" ? job.advice.result?.summary : "";
-  if (!items.length && !notes.length && !advice) return "";
-  return `<div class="concerns">${items.length ? `<ul>${items.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : ""}${advice ? `<p class="muted">AI: ${esc(advice)}</p>` : ""}${notes.map((note) => `<p class="muted">${esc(note)}</p>`).join("")}</div>`;
+  if (!items.length && !notes.length) return "";
+  return `<div class="concerns">${items.length ? `<ul>${items.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : ""}${notes.map((note) => `<p class="muted">${esc(note)}</p>`).join("")}</div>`;
 }
-function renderReviewFile(file, index, advice, review, multi, big) {
+function renderReviewFile(file, index, review, multi, big) {
   const selected = reviewSelections[file.id] ?? !(multi && review.status === "duplicate");
   const open = trackOpen[file.id] ?? (review.questions
     ? review.questions.some((q) => q.kind === "missing")
@@ -298,7 +273,7 @@ function renderReviewFile(file, index, advice, review, multi, big) {
   const duplicates = file.possible_duplicates || [];
   const fileDetails = [file.format, file.bitrate ? `${file.bitrate} kbps` : "", duration(file.duration)].filter(Boolean).join(" · ");
   const more = review.reasons.length > 1 ? `+${review.reasons.length - 1} more` : "";
-  return `<section class="review-file ${selected ? "" : "track-unselected"} ${open ? "open" : ""}" data-review-file="${esc(file.id)}" data-status="${review.status}"><div class="track-row"><input type="checkbox" data-select-file="${esc(file.id)}" ${selected ? "checked" : ""} ${multi ? "" : "hidden"} title="Include this track. Tracks left out stay in Review." aria-label="Include ${esc(title)}"><button type="button" class="track-toggle" data-toggle-track aria-expanded="${open}"><span class="track-number">${esc(number)}</span><span class="track-name"><strong data-track-title>${esc(title)}</strong><span class="muted">${esc([artist, fileDetails].filter(Boolean).join(" · "))}</span></span></button>${playButton(file.id, title, artist)}<span class="status status-${review.status}">${STATUS_LABELS[review.status]}</span></div>${review.questions?.length ? renderQuestions(file, review) : review.status === "check" ? `<ul class="track-reasons" data-more="${esc(more)}">${review.reasons.map((reason) => `<li>${esc(reason)}</li>`).join("")}</ul>` : ""}${review.replaces ? `<p class="track-note">Better quality than the copy in your library, which it replaces. Undo brings yours back.</p>` : ""}${review.skipReason === "not-better" ? `<p class="track-note">You already have this recording at the same or better quality.</p>` : ""}${review.skipReason === "repeat" ? `<p class="track-note">This download holds this song twice; its better copy is added instead.</p>` : ""}${review.status === "duplicate" && !["not-better", "repeat"].includes(review.skipReason) ? `<p class="track-note">Same audio as <strong>${esc(typeof file.duplicate_of === "string" ? file.duplicate_of : "a library track")}</strong>. Adding it reuses the existing file and tags.${file.duplicate_file_id ? ` ${playButton(file.duplicate_file_id, file.duplicate_of || "Library version", artist, "▶ Play yours")}` : ""}</p>` : ""}<div class="track-details"><div class="review-fields">${TAG_FIELDS.map((name) => reviewField(file, advice, name, originals)).join("")}</div>${duplicates.length ? `<div class="compare"><div><span class="muted">This download</span><span>${esc(fileDetails || "Unknown format")}</span>${playButton(file.id, title, artist)}</div>${duplicates.map((d) => `<div><span class="muted">In your library</span><span>${esc([d.title, d.album, d.format, d.bitrate ? `${d.bitrate} kbps` : "", duration(d.duration)].filter(Boolean).join(" · "))}</span>${d.id ? playButton(d.id, [d.title, d.album].filter(Boolean).join(" · ") || "Library version", d.artist, "▶ Play yours") : ""}</div>`).join("")}</div>` : ""}<p class="track-foot muted">${esc([file.filename, bytes(file.size), file.analysis_source ? `Analysis: ${analysisLabel(file.analysis_source)}` : "", advice?.status !== "check" ? advice?.reason : "", ...review.notes].filter(Boolean).join(" · "))} <a href="/api/files/${path(file.id)}/download">Download file</a></p></div></section>`;
+  return `<section class="review-file ${selected ? "" : "track-unselected"} ${open ? "open" : ""}" data-review-file="${esc(file.id)}" data-status="${review.status}"><div class="track-row"><input type="checkbox" data-select-file="${esc(file.id)}" ${selected ? "checked" : ""} ${multi ? "" : "hidden"} title="Include this track. Tracks left out stay in Review." aria-label="Include ${esc(title)}"><button type="button" class="track-toggle" data-toggle-track aria-expanded="${open}"><span class="track-number">${esc(number)}</span><span class="track-name"><strong data-track-title>${esc(title)}</strong><span class="muted">${esc([artist, fileDetails].filter(Boolean).join(" · "))}</span></span></button>${playButton(file.id, title, artist)}<span class="status status-${review.status}">${STATUS_LABELS[review.status]}</span></div>${review.questions?.length ? renderQuestions(file, review) : review.status === "check" ? `<ul class="track-reasons" data-more="${esc(more)}">${review.reasons.map((reason) => `<li>${esc(reason)}</li>`).join("")}</ul>` : ""}${review.replaces ? `<p class="track-note">Better quality than the copy in your library, which it replaces. Undo brings yours back.</p>` : ""}${review.skipReason === "not-better" ? `<p class="track-note">You already have this recording at the same or better quality.</p>` : ""}${review.skipReason === "repeat" ? `<p class="track-note">This download holds this song twice; its better copy is added instead.</p>` : ""}${review.status === "duplicate" && !["not-better", "repeat"].includes(review.skipReason) ? `<p class="track-note">Same audio as <strong>${esc(typeof file.duplicate_of === "string" ? file.duplicate_of : "a library track")}</strong>. Adding it reuses the existing file and tags.${file.duplicate_file_id ? ` ${playButton(file.duplicate_file_id, file.duplicate_of || "Library version", artist, "▶ Play yours")}` : ""}</p>` : ""}<div class="track-details"><div class="review-fields">${TAG_FIELDS.map((name) => reviewField(file, name, originals)).join("")}</div>${duplicates.length ? `<div class="compare"><div><span class="muted">This download</span><span>${esc(fileDetails || "Unknown format")}</span>${playButton(file.id, title, artist)}</div>${duplicates.map((d) => `<div><span class="muted">In your library</span><span>${esc([d.title, d.album, d.format, d.bitrate ? `${d.bitrate} kbps` : "", duration(d.duration)].filter(Boolean).join(" · "))}</span>${d.id ? playButton(d.id, [d.title, d.album].filter(Boolean).join(" · ") || "Library version", d.artist, "▶ Play yours") : ""}</div>`).join("")}</div>` : ""}<p class="track-foot muted">${esc([file.filename, bytes(file.size), file.analysis_source ? `Analysis: ${analysisLabel(file.analysis_source)}` : "", ...review.notes].filter(Boolean).join(" · "))} <a href="/api/files/${path(file.id)}/download">Download file</a></p></div></section>`;
 }
 function updateReviewSelection(container) {
   const inputs = [...container.querySelectorAll("[data-select-file]")];
@@ -551,15 +526,7 @@ $("#reviews").addEventListener("click", (e) => {
 document.addEventListener("click", (e) => {
   const button = e.target.closest("button");
   if (!button) return;
-  if (button.dataset.requestAdvice)
-    busy(button, async () => {
-      await api(`/api/jobs/${path(button.dataset.requestAdvice)}/advice`, {});
-      state.reviewSignature = "";
-      document.activeElement?.blur();
-      await loadReview();
-      toast("Review advice requested. Final approval is yours.");
-    });
-  else if (button.dataset.approve)
+  if (button.dataset.approve)
     busy(button, () => approveReview(button.dataset.approve, button.dataset.keep === "true"));
   else if (button.dataset.reject)
     busy(button, async () => {
@@ -578,6 +545,5 @@ logoutHooks.push(() => {
     for (const key of Object.keys(store)) delete store[key];
   state.reviews = [];
   state.reviewSignature = "";
-  state.reviewerConfigured = false;
   $("#reviews").innerHTML = "";
 });

@@ -3,8 +3,7 @@
 A self-hosted music setup: Navidrome for listening, an acquisition app
 for search and review, and Soulseek downloads through AirVPN. The app processes
 private copies with Beets, FFmpeg and Essentia. A model (Claude Haiku through the
-owner's cliproxy) matches search results and gives metadata advice; the user
-approves publication manually.
+owner's cliproxy) matches search results; downloads are published automatically.
 
 This repository contains application source, both Compose projects, pinned
 container images, configuration templates, agent tools, and deployment notes.
@@ -59,20 +58,11 @@ SoundCloud, Bandcamp and Vimeo URLs are supported.
    keeps only its best copy. A download with nothing new marks its request as
    already had. **Library → Duplicates** lists songs already in the library more
    than once, best copy first, and moves the extra copies to the trash.
-4. With automatic adding on (Requests, separately for requests and inbox
-   imports), tracks with nothing to decide go straight into the library. The
-   open questions below go to a model first (`review_model`, default
-   `claude-haiku-5-5` with `review_effort` high); it adds, replaces or
-   skips each track from the metadata and your rules (best copy only, skip
-   instrumentals, keep other versions), and its reason is kept on the job.
-   **Needs you** then holds only what the model was unsure of, each with one-click answers:
-   - a missing artist or title
-   - a file that names a different song than the one searched for
-   - one recording over 20 minutes
-   - a library version that may be a different recording
+4. Tracks go straight into the library. Other versions, untagged tracks and
+   long recordings are added alongside what you have. **Needs you** holds only a
+   single track that names a different song than the one asked for.
    **Recently added** lists the last week's additions. **Undo** takes tracks back
-   to Review and restores any version they replaced. Albums, mixed inbox batches,
-   filters, tag editing and model advice still work as before.
+   to Review and restores any version they replaced.
 5. Added tracks are published. Tracks left out stay in Review; skipped ones remain private. Navidrome
    scans the accepted library, and the Soulseek share tree gets managed audio
    links. Everything accepted is shared by default; admins can exclude tracks or
@@ -186,8 +176,7 @@ curl --fail http://127.0.0.1:4534/api/health
 Create Navidrome users through its first-run/admin interface. Acquisition uses
 their credentials for browser sign-in. Optional `navidrome_scan` credentials in
 acquisition config request an immediate scan; otherwise the scheduled scan runs
-every five minutes. The model key enables matching by model, the review model
-and metadata advice; without a key the matching rules and manual review still work.
+every five minutes. The model key enables matching by model; without a key the matching rules still work.
 
 Genre and mood estimates need Essentia's models (about 23 MB, CC BY-NC-ND 4.0)
 in the acquisition state directory. Run `./scripts/fetch-models.sh`; it uses
@@ -207,7 +196,7 @@ client configuration. The same authenticated REST API is described by
 A signed-in admin creates a dedicated token with `POST /api/agents` and a JSON
 `name`, optionally `"can_approve": true`. Tokens expire after 90 days and can be revoked with `DELETE /api/agents/{id}`.
 Store the token in a mode-`0600` credentials file. Agents may search, request music,
-import completed files, request advice, inspect reviews, cancel and retry jobs.
+import completed files, inspect reviews, cancel and retry jobs.
 They cannot reject reviews, edit tags, change sharing, or mint tokens. They can approve publication (without editing tags) only if the token was minted with `can_approve`; the approval is recorded as `approved_by: agent:<name>`.
 A publication retry only resumes an existing human approval.
 
@@ -238,16 +227,13 @@ to the agent's operating instructions, then start a new conversation with `/new`
 to refresh them.
 
 Ask Hermes to find a track or album, compare sources, queue your chosen source,
-check download progress, or summarize pending reviews. It can request model
-advice and report deterministic album/duplicate concerns. Publication remains a
-manual action in Acquire. The tool allowlist and backend agent permissions exclude
-approval, rejection and sharing changes. Dedicated credentials stay in the
+check download progress, or summarize what needs you. Downloads are published
+automatically; deciding the rare review needs a `can_approve` token. Dedicated credentials stay in the
 mode-0600 file named by `--credentials`; provision a replacement in Acquire if its
 90-day token expires.
 
 The example config leaves the model key blank. Every model call goes to one
-OpenAI-compatible endpoint (`llm_base_url`); `match_model`, `review_model` and
-`advice_model` all default to `claude-haiku-5-5`, independent of Hermes's chat model.
+OpenAI-compatible endpoint (`llm_base_url`); `match_model` defaults to `claude-haiku-5-5`, independent of Hermes's chat model.
 The container reaches cliproxy through its public URL because the proxy's host
 port is bound to 127.0.0.1.
 

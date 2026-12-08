@@ -1,19 +1,3 @@
-async function loadAutoAdd() {
-  const settings = await api("/api/settings/auto-add");
-  document.querySelectorAll("[data-auto-add]").forEach((input) => (input.checked = !!settings[input.dataset.autoAdd]));
-}
-document.querySelectorAll("[data-auto-add]").forEach((input) =>
-  input.addEventListener("change", async () => {
-    const body = Object.fromEntries([...document.querySelectorAll("[data-auto-add]")].map((i) => [i.dataset.autoAdd, i.checked]));
-    try {
-      await api("/api/settings/auto-add", body);
-      toast(input.checked ? "New downloads that need nothing from you go straight into the library." : "New downloads wait for you in Needs you.");
-    } catch (error) {
-      input.checked = !input.checked;
-      toast(error.message, true);
-    }
-  }),
-);
 async function loadInbox() {
   if (!state.isAdmin) return;
   const data = await api("/api/inbox");
@@ -133,7 +117,7 @@ document.addEventListener("click", (e) => {
 });
 views.settings = {
   load: async () => {
-    await Promise.all([loadAutoAdd(), state.isAdmin && loadUsers(), state.isAdmin && loadSharing().catch(showSharingError), state.isAdmin && loadAnalysis()]);
+    await Promise.all([state.isAdmin && loadUsers(), state.isAdmin && loadSharing().catch(showSharingError), state.isAdmin && loadAnalysis()]);
   },
   poll: async () => {
     if (state.isAdmin && !$("#sharing-enabled").disabled) await loadSharing().catch(showSharingError);
