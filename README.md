@@ -18,12 +18,9 @@ Music files, databases, credentials, VPN keys, and backups stay outside Git.
 | Navidrome | Playback and playlists | localhost:4533 |
 | Soulseek / slskd | Search, download and share approved audio | localhost:5030 through Gluetun |
 | AirVPN / Gluetun | Soulseek network connection and forwarded peer port | WireGuard; private settings |
-| Deemix | Existing separate downloader | localhost:6595 |
-| Redirects | Old Aurral and Lidarr addresses | localhost:3015 and localhost:8687 |
-| Beets maintenance | Optional manual tools container | `tools` Compose profile |
+| qBittorrent / Prowlarr | Torrent search and downloads | localhost:8091 / localhost:9696 through Gluetun |
 
-Deemix remains available separately. Acquisition's source pool currently uses
-Soulseek and yt-dlp. Free-text yt-dlp search uses YouTube; pasted YouTube,
+Acquisition's source pool uses Soulseek, torrents (Prowlarr) and yt-dlp. Free-text yt-dlp search uses YouTube; pasted YouTube,
 SoundCloud, Bandcamp and Vimeo URLs are supported.
 
 ## Acquisition workflow
@@ -107,8 +104,8 @@ album releases. Existing album tags are retained and can be corrected in review.
   library with `config/concerts/config.json` (template `examples/concerts.config.json`) and
   `deployment/music-concerts.*`. Acquire's Concerts tab (all signed-in users) reads its report
   (`state/concerts/latest.json`) through a read-only mount.
-- `compose.yaml`: acquisition, Navidrome and the legacy URL redirect. Project `music-stack`.
-- `compose.sources.yaml`: slskd, Gluetun, Deemix, web proxy and optional Beets.
+- `compose.yaml`: acquisition and Navidrome. Project `music-stack`.
+- `compose.sources.yaml`: slskd, qBittorrent, Prowlarr and FlareSolverr behind Gluetun.
   Project `lidarr`; its network is `lidarr_default`.
 - `examples/`: configuration templates with placeholders for secrets.
 - `deployment/`: reverse-proxy settings and Cloudflare ingress example.
@@ -147,9 +144,6 @@ docker compose build acquisition
 docker compose up -d --no-deps acquisition
 ```
 
-`REDIRECT_CONF` and `DEEMIX_PROXY_CONF` can point the Nginx containers at private
-copies of the files in `deployment/` that use your real hostnames.
-
 ## New installation
 
 Requires Docker Compose, Linux `/dev/net/tun` for the VPN, and enough disk for
@@ -163,7 +157,6 @@ media root with ownership that permits that user to write:
   incoming/acquisition/
   downloads/slskd/
   downloads/slskd-incomplete/
-  downloads/deemix/
 ```
 
 Run `./scripts/init-config.sh`, then edit the private files under `config/`:
@@ -177,13 +170,9 @@ Run `./scripts/init-config.sh`, then edit the private files under `config/`:
 - `airvpn/airvpn.env`: WireGuard private/preshared keys, addresses and selected
   country. Match the AirVPN forwarded port to `soulseek.listen_port` and
   `FIREWALL_VPN_INPUT_PORTS`. Configure the forwarded port in your AirVPN account.
-- `deemix/htpasswd`: create a private Nginx password file before starting its proxy.
-  Sign in/configure the existing Deemix application separately.
 - `navidrome/navidrome.toml`: folder-based albums and portable musical key tags.
 
 Replace every `CHANGE_ME` value. Keep configuration files private with mode `0600`.
-For `deemix/htpasswd`, use mode `0644` so Nginx workers can read it, and keep
-its host directory `config/deemix` at mode `0700`.
 Public hostname changes also require editing the proxy files and tunnel ingress.
 Then start the download project to create the external network, followed by the
 player and acquisition project:
