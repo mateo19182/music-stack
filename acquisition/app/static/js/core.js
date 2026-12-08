@@ -21,7 +21,6 @@ const state = {
   searchSource: "all",
   link: null,
   libraryGeneration: 0,
-  concertsGeneration: 0,
   libraryFiles: {},
   analysisRunning: false,
   reviewSignature: "",

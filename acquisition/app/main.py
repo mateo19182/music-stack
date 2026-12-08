@@ -21,7 +21,6 @@ from .wishlist import KINDS, Wishlist, covered_suggestions, item_id as wishlist_
 from . import finder as finding
 from .finder import Finder
 from typing import List, Literal
-from . import concerts
 from .health import SoulseekHealth, telegram
 from .ingestion import Ingestor, IngestionCancelled
 from .keys import camelot, key_fields, sort_key
@@ -1956,14 +1955,6 @@ def sound_rank(records, like, describe):
     return {path: index for index, (path, _) in enumerate(found)}
 
 
-@app.get("/api/library/duplicates")
-def library_duplicates(user=Depends(check_user)):
-    """Library tracks that are one recording more than once, the best copy first in each group."""
-    groups = duplicates.groups(store.list("files", "published=1"))
-    groups.sort(key=lambda g: (str(g[0].get("artist") or "").casefold(), str(g[0].get("title") or "").casefold()))
-    return {"groups": [[file_view(r) for r in g] for g in groups], "extra": sum(len(g) - 1 for g in groups)}
-
-
 @app.post("/api/files/{id}/tags")
 def edit_file_tags(id: str, body: dict, user=Depends(check_user)):
     """Rewrite tags of a published library file. Audio is not changed."""
@@ -2622,26 +2613,6 @@ def import_files(body: Import, user=Depends(check_user)):
         created_at=now(),
     )
     return job_view(store.get("jobs", id))
-
-
-CONCERTS_REPORT = Path(config.get("concerts_report", "/concerts/latest.json"))
-
-
-@app.get("/api/concerts")
-def concert_listings(user=Depends(check_user), area: Literal["all", "preferred"] = "all",
-                     q: str = Query("", max_length=100), days: int = Query(0, ge=0, le=730)):
-    """The concert worker's latest report, filtered; read-only, no provider calls."""
-    require_manual(user)
-    run = concerts.load_run(CONCERTS_REPORT.with_name("run-status.json"))
-    report, problem = concerts.load_report(CONCERTS_REPORT)
-    if problem:
-        return concerts.empty_view(*problem, run=run)
-    return concerts.build_view(report, area=area, q=q, days=days, run=run)
-
-
-app.mount(
-    "/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static"
-)
 
 
 @app.get("/")

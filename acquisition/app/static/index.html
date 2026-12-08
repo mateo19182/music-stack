@@ -19,7 +19,6 @@
     <script defer src="/static/js/overview.js?v=20261103-2"></script>
     <script defer src="/static/js/users.js?v=20261103-2"></script>
     <script defer src="/static/js/settings.js?v=20261103-2"></script>
-    <script defer src="/static/js/concerts.js?v=20261103-2"></script>
     <script defer src="/static/js/main.js?v=20261103-2"></script>
   </head>
   <body>
@@ -62,7 +61,6 @@
           ><button data-tab="requests">Requests <span id="nav-requests" class="count"></span></button
           ><button data-tab="library">Library</button
           ><button data-tab="search">Search</button
-          ><button data-tab="concerts">Concerts</button
           ><button data-tab="settings">Settings</button>
         </nav>
 
@@ -79,7 +77,7 @@
 
         <section id="needs-view" hidden>
           <h1>Needs you</h1>
-          <p class="muted">Only what the app, the review model and your agent could not settle on their own.</p>
+          <p class="muted">Only what the app and your agent could not settle on their own.</p>
           <div id="needs-empty" class="empty" hidden>All clear. Nothing needs you right now.</div>
           <div id="agent-requests"></div>
           <div id="checks"></div>
@@ -157,9 +155,6 @@
               <h1>Library</h1>
             </div>
             <span id="library-count" class="muted"></span>
-            <button type="button" class="quiet" id="library-duplicates" data-admin hidden>
-              Duplicates
-            </button>
           </div>
           <form id="library-form" class="panel library-tools">
             <div class="search-row">
@@ -264,29 +259,6 @@
           </div>
         </section>
 
-        <section id="concerts-view" hidden>
-          <div class="section-title">
-            <h1>Concerts</h1>
-            <button id="refresh-concerts" class="quiet">Refresh</button>
-          </div>
-          <p id="concerts-check" class="muted" role="status"></p>
-          <div id="concerts-notice" class="outage concert-notice" role="alert" hidden></div>
-          <form id="concerts-form" class="concert-filters" autocomplete="off">
-            <fieldset class="segmented choice" aria-label="Where">
-              <label><input type="radio" name="area" value="all" checked /><span>All Spain</span></label
-              ><label><input type="radio" name="area" value="preferred" /><span>Preferred areas</span></label>
-            </fieldset>
-            <label>Artist or event<input name="q" type="search" maxlength="100" placeholder="Filter by name" /></label>
-            <label>When<select name="days">
-              <option value="30">Next 30 days</option>
-              <option value="90">Next 3 months</option>
-              <option value="180">Next 6 months</option>
-              <option value="0" selected>All upcoming</option>
-            </select></label>
-          </form>
-          <p id="concerts-summary" class="muted"></p>
-          <div id="concerts"></div>
-        </section>
 
         <section id="settings-view" hidden>
           <h1>Settings</h1>

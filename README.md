@@ -58,8 +58,7 @@ SoundCloud, Bandcamp and Vimeo URLs are supported.
    on another album it is only when the lengths agree within 3 seconds, and
    otherwise the new track is added alongside it. A song a download holds twice
    keeps only its best copy. A download with nothing new marks its request as
-   already had. **Library → Duplicates** lists songs already in the library more
-   than once, best copy first, and moves the extra copies to the trash.
+   already had.
 4. Tracks go straight into the library. Other versions, untagged tracks and
    long recordings are added alongside what you have. **Needs you** holds only a
    single track that names a different song than the one asked for.
@@ -102,9 +101,8 @@ album releases. Existing album tags are retained and can be corrected in review.
 - `acquisition/`: FastAPI app, workers, classic frontend, tests and MCP bridge.
 - Concert alerts run [concert-alerts](https://github.com/mateo19182/concert-alerts) against this
   library with `config/concerts/config.json` (template `examples/concerts.config.json`) and
-  `deployment/music-concerts.*`. Acquire's Concerts tab (all signed-in users) reads its report
-  (`state/concerts/latest.json`) through a read-only mount.
-- `compose.yaml`: acquisition and Navidrome. Project `music-stack`.
+  `deployment/music-concerts.*`; it sends its alerts on its own.
+- `compose.yaml`: acquisition, music-analyze and Navidrome. Project `music-stack`.
 - `compose.sources.yaml`: slskd, qBittorrent, Prowlarr and FlareSolverr behind Gluetun.
   Project `lidarr`; its network is `lidarr_default`.
 - `examples/`: configuration templates with placeholders for secrets.
