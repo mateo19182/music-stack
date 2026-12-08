@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
-install -d -m 700 config/acquisition config/navidrome config/slskd config/airvpn/gluetun
+install -d -m 700 config/acquisition config/analyzer config/navidrome config/slskd config/airvpn/gluetun
 copy_if_missing() {
   if [[ ! -e "$2" ]]; then install -m 600 "$1" "$2"; fi
 }

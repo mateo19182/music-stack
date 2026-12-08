@@ -1,0 +1,27 @@
+[project]
+name = "music-analyze"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+# Models (CC BY-NC-SA, MTG): fetched into /state/models by scripts/fetch-models.sh. CLAP2 (Apache-2.0)
+# and beat-this (MIT) download their checkpoints into the cache on first use.
+dependencies = [
+    "numpy>=2,<3",
+    "essentia==2.1b6.dev1389",
+    "onnxruntime-gpu>=1.32,<2",
+    "nvidia-curand>=10.4,<11",   # onnxruntime's CUDA provider needs it; torch's wheels do not bring it
+    "torch>=2.15,<3",
+    "torchaudio>=2.11,<3",
+    "beat-this==1.1.0",
+    "open_clip_torch>=4.2.1,<5",
+    "soundfile>=0.13",
+]
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = [".", "tests"]
+testpaths = ["tests"]

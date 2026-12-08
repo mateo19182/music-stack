@@ -1,5 +1,5 @@
 function downloads(file, editable = false) {
-  return `<button class="quiet" data-preview="${esc(file.id)}" data-title="${esc(file.title || file.filename || "Track")}" data-artist="${esc(file.artist || "")}">Play</button><a href="/api/files/${path(file.id)}/download">Download</a><details class="more-actions"><summary aria-label="More actions for ${esc(file.title || "track")}">More</summary><div>${file.published && file.shared !== undefined ? (state.isAdmin ? `<label class="checkbox"><input type="checkbox" data-share-file="${esc(file.id)}" ${file.shared ? "checked" : ""}>Share on Soulseek</label><span class="error sharing-file-error" role="alert"></span>` : `<span class="muted">${file.shared ? "Selected for sharing" : "Private on Soulseek"}</span>`) : ""}${editable && state.isAdmin ? `<button class="quiet" data-edit-tags="${esc(file.id)}">Edit tags</button>` : ""}${file.album_id ? `<a href="/api/albums/${path(file.album_id)}/download">Album ZIP</a>` : ""}${file.navidrome_url ? `<a href="${safeLink(file.navidrome_url)}" target="_blank" rel="noopener">Open in Navidrome ↗</a>` : ""}<span class="muted">${esc([file.format, file.bitrate ? `${file.bitrate} kbps` : "", duration(file.duration), bytes(file.size)].filter(Boolean).join(" · "))}</span></div></details>`;
+  return `<button class="quiet" data-preview="${esc(file.id)}" data-title="${esc(file.title || file.filename || "Track")}" data-artist="${esc(file.artist || "")}">Play</button>${file.published ? `<button class="quiet" data-like="${esc(file.id)}" title="Tracks that sound like this one; the filters still apply">Similar</button>` : ""}<a href="/api/files/${path(file.id)}/download">Download</a><details class="more-actions"><summary aria-label="More actions for ${esc(file.title || "track")}">More</summary><div>${file.published && file.shared !== undefined ? (state.isAdmin ? `<label class="checkbox"><input type="checkbox" data-share-file="${esc(file.id)}" ${file.shared ? "checked" : ""}>Share on Soulseek</label><span class="error sharing-file-error" role="alert"></span>` : `<span class="muted">${file.shared ? "Selected for sharing" : "Private on Soulseek"}</span>`) : ""}${editable && state.isAdmin ? `<button class="quiet" data-edit-tags="${esc(file.id)}">Edit tags</button>` : ""}${file.album_id ? `<a href="/api/albums/${path(file.album_id)}/download">Album ZIP</a>` : ""}${file.navidrome_url ? `<a href="${safeLink(file.navidrome_url)}" target="_blank" rel="noopener">Open in Navidrome ↗</a>` : ""}<span class="muted">${esc([file.format, file.bitrate ? `${file.bitrate} kbps` : "", duration(file.duration), bytes(file.size)].filter(Boolean).join(" · "))}</span></div></details>`;
 }
 function filterOptions(name, values, invalidCount = 0) {
   const select = $(`#library-form [name="${name}"]`),
@@ -69,6 +69,7 @@ async function loadLibrary() {
     "key",
     "bpm_min",
     "bpm_max",
+    "describe",
   ].filter((name) => $(`#library-form [name="${name}"]`).value).length
     ? "· active"
     : "";
@@ -147,8 +148,16 @@ $("#library-form").addEventListener("change", (e) => {
   state.page = 1;
   loadLibrary().catch((e) => toast(e.message, true));
 });
+function clearLike() {
+  $("#library-form [name=like]").value = "";
+  $("#like-filter").hidden = true;
+}
+$("#library-form [name=describe]").addEventListener("input", (e) => {
+  if (e.target.value) clearLike();
+});
 $("#reset-filters").addEventListener("click", () => {
   $("#library-form").reset();
+  clearLike();
   state.page = 1;
   loadLibrary().catch((e) => toast(e.message, true));
 });
@@ -199,6 +208,22 @@ document.addEventListener("click", (e) => {
     row.insertAdjacentHTML("afterend", tagEditor(state.libraryFiles[button.dataset.editTags]));
     row.nextElementSibling.querySelector("input").focus();
   } else if (button.dataset.closeTags !== undefined) button.closest("form").remove();
+  else if (button.dataset.like) {
+    const file = state.libraryFiles[button.dataset.like];
+    $("#library-form [name=like]").value = button.dataset.like;
+    $("#library-form [name=describe]").value = "";
+    $("#like-filter").hidden = false;
+    $("#like-filter").innerHTML = `Sounds like <strong>${esc(file?.title || "this track")}</strong>${file?.artist ? ` by ${esc(file.artist)}` : ""} <button type="button" class="link" data-clear-like>Clear</button>`;
+    state.page = 1;
+    busy(button, async () => {
+      await loadLibrary();
+      $("#library-view").scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  } else if (button.dataset.clearLike !== undefined) {
+    clearLike();
+    state.page = 1;
+    busy(button, loadLibrary);
+  }
   else if (button.dataset.removeDuplicates !== undefined) busy(button, removeDuplicates);
   else if (button.dataset.closeDuplicates !== undefined) busy(button, loadLibrary);
   else if (button.dataset.page) {

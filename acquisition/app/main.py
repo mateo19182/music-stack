@@ -25,9 +25,9 @@ from . import concerts
 from .health import SoulseekHealth, telegram
 from .ingestion import Ingestor, IngestionCancelled
 from .keys import camelot, key_fields, sort_key
-from .library_tags import analyze_file, needs_analysis, read_tags, spelling_outdated, update_sidecar, write_tags
+from .library_tags import analyze_file, needs_analysis, read_tags, update_sidecar, write_tags
 from .lookup import Catalog
-from .audio_models import models_at
+from .analyzer import Analyzer, AnalyzerUnavailable
 from .sharing import Sharing
 from .review_summary import summarize
 from .review_questions import plans as review_plans_for
@@ -297,6 +297,7 @@ def soulseek_watcher():
 
 
 match_finder = Finder(config)
+analyzer = Analyzer(config)
 wishlist = Wishlist(store, config, lambda: Sources(config), lambda candidate, user: enqueue(candidate, user),
                     soulseek_ready=lambda: soulseek_health.ready(), youtube_ready=lambda: config.get("youtube_enabled", True) and _premium["working"] is True,
                     youtube_enabled=lambda: config.get("youtube_enabled", True), finder=match_finder if match_finder.enabled else None)
@@ -656,62 +657,69 @@ def save_analysis_status(**updates):
 
 
 def analyze_library(username):
-    """Fill missing BPM, key, genre, year and mood; rewrite key and genre spellings."""
+    """Fill missing BPM, key, genre, year and mood through music-analyze, which also keeps each
+    track's embedding for Similar and Describe; rewrite key and genre spellings. Runs until no
+    track is left, so tracks published meanwhile are included."""
     catalog = Catalog(config)
-    models = models_at(config.get("models_root") or str(STATE / "models"))
     counts = {"checked": 0, "updated": 0, "bpm_added": 0, "key_added": 0, "key_normalized": 0,
               "genre_added": 0, "genre_normalized": 0, "year_added": 0, "mood_added": 0,
               "long_recordings": 0, "no_estimate": 0, "failed": 0}
-    candidates = []
-    for record in store.list("files", "published=1"):
-        path = Path(record["path"])
-        # A file already tried is retried only after it changes, or when spelling rules changed since.
-        if (path.is_relative_to(LIBRARY) and path.is_file() and not path.is_symlink()
-                and ((needs_analysis(record, moods=models.available)
-                      and record.get("analysis_attempted_mtime") != path.stat().st_mtime_ns)
-                     or spelling_outdated(record))):
-            candidates.append(record["id"])
     save_analysis_status(status="running", started_by=username, started_at=now(), finished_at=None,
-                         total=len(candidates), cancel_requested=False, detail=None,
-                         audio_models=models.available, **counts)
+                         total=0, cancel_requested=False, detail=None, **counts)
 
     def cancelled():
         return stop.is_set() or bool(analysis_status().get("cancel_requested"))
 
-    for id in candidates:
-        if cancelled():
+    try:
+        version = analyzer.version()
+    except AnalyzerUnavailable as exc:
+        save_analysis_status(status="failed", finished_at=now(), detail=str(exc)[:300], **counts)
+        return
+    tried = set()
+    while not cancelled():
+        candidates = [r["id"] for r in store.list("files", "published=1")
+                      if r["id"] not in tried and Path(r["path"]).is_relative_to(LIBRARY)
+                      and needs_analysis(r, version) and Path(r["path"]).is_file()]
+        if not candidates:
             break
-        try:
-            record = store.get("files", id)
-            path = Path(record["path"]).resolve(strict=True)
-            if not path.is_relative_to(LIBRARY):
-                continue
-            changes, sources, note = analyze_file(path, catalog, models, cancelled)
-            with library_lock:
+        tried.update(candidates)
+        save_analysis_status(total=counts["checked"] + len(candidates))
+        for id in candidates:
+            if cancelled():
+                break
+            try:
                 record = store.get("files", id)
-                tags = refresh_file_tags(path, record)
-                tags["analysis_source"].update(sources)
-                tags["analysis_attempted_mtime"] = tags["mtime_ns"]
-                save_file_record({**record, **tags})
-                if changes:
-                    update_sidecar(path, tags, tags["analysis_source"])
-            counts["updated"] += bool(changes)
-            counts["bpm_added"] += "bpm" in changes
-            counts["key_added"] += "key" in sources
-            counts["key_normalized"] += "key" in changes and "key" not in sources
-            counts["genre_added"] += "genre" in sources
-            counts["genre_normalized"] += "genre" in changes and "genre" not in sources
-            counts["year_added"] += "year" in sources
-            counts["mood_added"] += "mood" in sources
-            counts["long_recordings"] += note == "long-recording"
-            counts["no_estimate"] += note == "no-confident-estimate"
-        except IngestionCancelled:
-            break
-        except Exception:
-            log.exception("Could not analyze library file %s", id)
-            counts["failed"] += 1
-        counts["checked"] += 1
-        save_analysis_status(**counts)
+                path = Path(record["path"]).resolve(strict=True)
+                if not path.is_relative_to(LIBRARY) or path.is_symlink():
+                    continue
+                changes, sources, note, analyzed = analyze_file(path, catalog, analyzer)
+                with library_lock:
+                    record = store.get("files", id)
+                    tags = refresh_file_tags(path, record)
+                    tags["analysis_source"].update(sources)
+                    tags["analysis_version"] = analyzed
+                    save_file_record({**record, **tags})
+                    if changes:
+                        update_sidecar(path, tags, tags["analysis_source"])
+                counts["updated"] += bool(changes)
+                counts["bpm_added"] += "bpm" in changes
+                counts["key_added"] += "key" in sources
+                counts["key_normalized"] += "key" in changes and "key" not in sources
+                counts["genre_added"] += "genre" in sources
+                counts["genre_normalized"] += "genre" in changes and "genre" not in sources
+                counts["year_added"] += "year" in sources
+                counts["mood_added"] += "mood" in sources
+                counts["long_recordings"] += note == "long-recording"
+                counts["no_estimate"] += note == "no-confident-estimate"
+            except AnalyzerUnavailable as exc:
+                log.warning("Library analysis stopped: %s", exc)
+                save_analysis_status(status="failed", finished_at=now(), detail=str(exc)[:300], **counts)
+                return
+            except Exception:
+                log.exception("Could not analyze library file %s", id)
+                counts["failed"] += 1
+            counts["checked"] += 1
+            save_analysis_status(**counts)
     save_analysis_status(
         status="cancelled" if cancelled() else "complete", finished_at=now(),
         detail=request_scan(f"{counts['updated']} tracks updated") if counts["updated"] else "No tags changed",
@@ -875,6 +883,7 @@ def worker(stages=("queued", "process_queued", "publish_queued"), quick_only=Fal
                         "DELETE FROM files WHERE job_id=? AND published=0", (id,)
                     )
                 discard_download(job)
+                start_analysis("publish")
                 store.update_job(
                     id,
                     stage="published",
@@ -1857,10 +1866,15 @@ def library(
     bpm_min: str = "",
     bpm_max: str = "",
     page: int = 1,
-    sort: str = "title",
+    sort: str = "",
+    like: str = "",
+    describe: str = "",
     user=Depends(check_user),
 ):
+    """The published library. `like` (a file id) or `describe` (text) ranks it by sound through
+    music-analyze; the other filters still apply, so Similar can keep to a BPM range and key."""
     records = store.list("files", "published=1")
+    rank = sound_rank(records, like, describe[:300].strip()) if like or describe.strip() else None
     genres = sorted({g for r in records for g in (r.get("genres") or [r.get("genre")]) if g}, key=str.casefold)
     keys = sorted({r["key"] for r in records if r.get("key")}, key=sort_key)
     invalid_keys = sum(bool(r.get("key_tag") and not r.get("key")) for r in records)
@@ -1872,6 +1886,8 @@ def library(
         raise HTTPException(400, "BPM filter must be numeric")
     filtered = []
     for r in records:
+        if rank is not None and r["path"] not in rank:
+            continue
         if (
             q
             and q.casefold()
@@ -1893,20 +1909,22 @@ def library(
         if hi is not None and (bpm is None or bpm > hi):
             continue
         filtered.append(r)
-    if sort not in {"title", "artist", "album", "genre", "bpm", "key"}:
-        sort = "title"
-    filtered.sort(
-        key=lambda r: (
-            r.get(sort) is None,
-            (
-                float(r.get(sort) or 0)
-                if sort == "bpm"
-                else sort_key(r.get(sort))
-                if sort == "key"
-                else str(r.get(sort) or "").casefold()
-            ),
+    if rank is not None and sort not in {"title", "artist", "album", "genre", "bpm", "key"}:
+        filtered.sort(key=lambda r: rank[r["path"]])
+    else:
+        sort = sort if sort in {"title", "artist", "album", "genre", "bpm", "key"} else "title"
+        filtered.sort(
+            key=lambda r: (
+                r.get(sort) is None,
+                (
+                    float(r.get(sort) or 0)
+                    if sort == "bpm"
+                    else sort_key(r.get(sort))
+                    if sort == "key"
+                    else str(r.get(sort) or "").casefold()
+                ),
+            )
         )
-    )
     page = max(1, page)
     size = 50
     return {
@@ -1917,6 +1935,25 @@ def library(
         "keys": keys,
         "invalid_key_count": invalid_keys,
     }
+
+
+def sound_rank(records, like, describe):
+    """{path: rank} of the tracks that sound most like a library file or a text description."""
+    try:
+        if like:
+            source = next((r for r in records if r["id"] == like), None)
+            if not source:
+                raise HTTPException(404, "No such library track")
+            found = analyzer.similar(source["path"], 200)
+            if found is None:
+                raise HTTPException(409, "This track has not been analysed yet; Similar works once it has")
+            found = [(str(Path(source["path"]).resolve()), 1.0)] + found
+        else:
+            found = analyzer.search(describe, 200)
+    except AnalyzerUnavailable:
+        log.warning("Sound search unavailable", exc_info=True)
+        raise HTTPException(503, "Similar and Describe need music-analyze, which is not answering") from None
+    return {path: index for index, (path, _) in enumerate(found)}
 
 
 @app.get("/api/library/duplicates")
@@ -1979,7 +2016,7 @@ def scheduled_analysis_due(now_local, status, hour):
 
 
 def analysis_scheduler():
-    """Daily run for tracks with missing or misspelled tags (analysis_hour, local time)."""
+    """Daily run as a safety net for tracks publication did not start one for (analysis_hour, local time)."""
     while not stop.wait(600):
         now_local = time.localtime()
         if scheduled_analysis_due(now_local, analysis_status(), config.get("analysis_hour", 4)):

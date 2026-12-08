@@ -167,8 +167,14 @@
                 >Search library<input
                   name="q"
                   placeholder="Artist, title or album" /></label
+              ><label class="grow"
+                >Describe the sound<input
+                  name="describe"
+                  maxlength="300"
+                  placeholder="Dark rolling drum and bass with a deep bassline" /></label
               ><label
                 >Sort<select name="sort">
+                  <option value="">Best match</option>
                   <option value="title">Title</option>
                   <option value="artist">Artist</option>
                   <option value="album">Album</option>
@@ -181,6 +187,8 @@
                 Reset
               </button>
             </div>
+            <input type="hidden" name="like" />
+            <p id="like-filter" class="muted" hidden></p>
             <details>
               <summary>
                 Genre, key and tempo <span id="filter-summary"></span>
@@ -303,19 +311,17 @@
           <section id="library-analysis" class="settings-block" data-admin hidden>
             <h2>Tag analysis</h2>
             <p class="muted">
-              Fills tracks that have no BPM, key, genre, year or mood. Genre and
-              year come from MusicBrainz first, then Discogs and Last.fm; when they have
-              nothing, genre, mood, BPM and key are estimated from the audio.
-              Values already in a file are kept, except that keys are rewritten
-              as Camelot (Am becomes 8A) and genres in one spelling (Hip-Hop
-              becomes Hip Hop). Key tags that are not keys are listed under
-              Key → Not a key for you to fix. BPM and key are not estimated for
-              files longer than 10 minutes; genre and mood are not estimated
-              from audio beyond 20 minutes.
+              Runs on its own after each download. Fills tracks that have no BPM, key, genre,
+              year or mood and indexes them for Similar and Describe. Genre and year come from
+              MusicBrainz, Discogs and Last.fm first; otherwise they are estimated from the audio
+              on the GPU (music-analyze). Values already in a file are kept, except that keys are
+              rewritten as Camelot (Am becomes 8A) and genres in one spelling (Hip-Hop becomes
+              Hip Hop). BPM and key are not estimated beyond 10 minutes, genre and mood not
+              beyond 20.
             </p>
             <div class="actions">
               <button type="button" id="start-analysis">
-                Analyze missing tags</button
+                Analyze now</button
               ><button type="button" class="quiet" id="cancel-analysis" hidden>
                 Stop
               </button>

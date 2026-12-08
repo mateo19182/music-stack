@@ -2,7 +2,8 @@
 
 A self-hosted music setup: Navidrome for listening, an acquisition app
 for search and review, and Soulseek downloads through AirVPN. The app processes
-private copies with Beets, FFmpeg and Essentia. A model (Claude Haiku through the
+private copies with Beets and FFmpeg; music-analyze estimates BPM, key, genre and mood
+on the GPU and indexes the library by sound. A model (Claude Haiku through the
 owner's cliproxy) matches search results; downloads are published automatically.
 
 This repository contains application source, both Compose projects, pinned
@@ -15,6 +16,7 @@ Music files, databases, credentials, VPN keys, and backups stay outside Git.
 | --- | --- | --- |
 | Acquisition | Search, downloads, review, library downloads and sharing choices | localhost:4534 |
 | Navidrome | Playback and playlists | localhost:4533 |
+| music-analyze | BPM, key, genre and mood estimates; Similar and Describe | music-stack network only (port 4535) |
 | Soulseek / slskd | Search, download and share approved audio | localhost:5030 through Gluetun |
 | AirVPN / Gluetun | Soulseek network connection and forwarded peer port | WireGuard; private settings |
 | qBittorrent / Prowlarr | Torrent search and downloads | localhost:8091 / localhost:9696 through Gluetun |
@@ -73,14 +75,22 @@ SoundCloud, Bandcamp and Vimeo URLs are supported.
    edit a track's tags from More → Edit tags. Tag edits made with other tools
    are picked up within five minutes.
 
-Missing BPM, key, genre, year and mood are filled during ingestion and, for
-existing music, by Library → Tag analysis. MusicBrainz is authoritative: its
-first release year and genres are used first, then Discogs (year, styles), then
-Last.fm artist tags for genre. When the catalogs have nothing, genre comes from Essentia's Discogs-EffNet model.
-Mood (happy, sad, aggressive, relaxed, party, danceable), BPM and key always
-come from the audio. Values already in a file are kept, every filled value
-records its source, and files over 20 minutes are not analyzed from audio. Key
-tags that are not keys are listed under Key → Not a key for manual correction.
+Genre and year are looked up during ingestion. MusicBrainz is authoritative:
+its first release year and genres are used first, then Discogs (year, styles),
+then Last.fm artist tags. After publication, the tag analysis (Settings → Tag
+analysis; it also runs after every download and daily) sends each new track to
+`music-analyze` (`analyzer/`), which fills what is still missing from the audio:
+BPM (beat-this), key (Essentia, EDM profile), genre (MAEST, Discogs styles) and
+mood (Discogs-EffNet heads: happy, sad, aggressive, relaxed, party, danceable).
+It also keeps a CLAP2 embedding of every track: **Similar** on a library track
+ranks the library by sound, and **Describe the sound** searches it by text, both
+under the genre, key and BPM filters. Values already in a file are kept, every
+filled value records its source, BPM and key are not estimated beyond 10
+minutes, genre and mood not beyond 20. Key tags that are not keys are listed
+under Key → Not a key for manual correction.
+
+music-analyze holds no models while idle: they load in a child process on the
+first request (GPU, about 3 GB of VRAM) and unload after five idle minutes.
 
 An album/playlist URL imports its available audio files. A single full-concert
 video remains one file; YouTube chapters are not split into separate tracks.
@@ -178,10 +188,11 @@ their credentials for browser sign-in. Optional `navidrome_scan` credentials in
 acquisition config request an immediate scan; otherwise the scheduled scan runs
 every five minutes. The model key enables matching by model; without a key the matching rules still work.
 
-Genre and mood estimates need Essentia's models (about 23 MB, CC BY-NC-ND 4.0)
-in the acquisition state directory. Run `./scripts/fetch-models.sh`; it uses
-`ACQUISITION_STATE_DIR` from `.env`, verifies checksums and can be rerun.
-Without the models, catalog lookups and BPM/key analysis still work.
+music-analyze needs Essentia's ONNX models (about 390 MB, MTG, non-commercial
+licence) in its state directory: run `./scripts/fetch-models.sh`; it uses
+`ANALYZER_STATE_DIR` from `.env`, verifies checksums and can be rerun. CLAP2
+(Apache-2.0) and beat-this (MIT) download their checkpoints into
+`ANALYZER_STATE_DIR/cache` on first use. It needs the NVIDIA container runtime.
 
 Cloudflared runs separately on the host. The ingress example documents the
 local targets; tunnel credentials and account configuration are not in this repo.
@@ -202,15 +213,15 @@ A publication retry only resumes an existing human approval.
 
 ## Development and verification
 
-Python 3.11 supports the pinned Essentia TensorFlow wheel. Set
-`ESSENTIA_MODELS` to a fetched model directory to include the real-model test. FFmpeg, ffprobe and Chromaprint
-must be installed for ingestion tests. The Docker image also includes Node 24 for
+FFmpeg, ffprobe and Chromaprint must be installed for ingestion tests. The Docker image also includes Node 24 for
 yt-dlp's YouTube JavaScript support.
 
 ```sh
 uv sync --project acquisition --frozen --group dev
 PYTHONPATH=acquisition acquisition/.venv/bin/pytest -q acquisition/tests
 for f in acquisition/app/static/js/*.js; do node --check "$f"; done
+uv sync --project analyzer --frozen --group dev
+(cd analyzer && .venv/bin/pytest -q)
 ```
 
 ## Hermes and Telegram

@@ -461,13 +461,26 @@ def test_admin_edits_library_tags_in_the_file(backend, monkeypatch):
     assert client.post(f'/api/files/{id}/tags', json={'key': '8A'}).status_code == 403
 
 
+class FakeAnalyzer:
+    def __init__(self, **found):
+        self.found = {'bpm': 124.0, 'key': '8A', 'genre': ['Hip-Hop'], 'mood': ['Relaxed', 'Danceable'], **found}
+        self.calls = []
+
+    def version(self):
+        return 1
+
+    def analyze(self, path, duration=None):
+        self.calls.append(Path(path).name)
+        return {**self.found, 'version': 1}
+
+
 def test_library_analysis_fills_missing_and_normalizes_without_replacing(backend, monkeypatch):
     from mediafile import MediaFile
 
     main, client = backend
     signin(main, client, monkeypatch)
-    calls = []
-    monkeypatch.setattr('app.library_tags._analyze', lambda path, need_bpm, need_key, cancelled: calls.append((need_bpm, need_key)) or (124.0 if need_bpm else None, '8A' if need_key else None))
+    analyzer = FakeAnalyzer()
+    monkeypatch.setattr(main, 'analyzer', analyzer)
     done = dict(genre=['House'], year=2001, mood=['Party'])
     missing, missing_id = library_track(main, 'missing.mp3', **done)
     standard, standard_id = library_track(main, 'standard.mp3', key='Ebm', bpm=120, **done)
@@ -477,9 +490,9 @@ def test_library_analysis_fills_missing_and_normalizes_without_replacing(backend
     main.index_library()
     main.analyze_library('mateo')
     status = client.get('/api/library/analysis').json()
-    assert status['status'] == 'complete' and status['total'] == 2
+    assert status['status'] == 'complete' and status['total'] == 4   # every track gets its embedding
     assert (status['bpm_added'], status['key_added'], status['key_normalized']) == (1, 1, 1)
-    assert calls == [(True, True)]
+    assert sorted(analyzer.calls) == ['complete.mp3', 'junk.mp3', 'missing.mp3', 'standard.mp3']
     assert MediaFile(str(missing)).initial_key == '8A' and MediaFile(str(missing)).bpm_precise == 124.0
     assert main.store.get('files', missing_id)['analysis_source'].keys() == {'bpm', 'key'}
     assert MediaFile(str(standard)).initial_key == '2A'
@@ -489,6 +502,54 @@ def test_library_analysis_fills_missing_and_normalizes_without_replacing(backend
     assert client.get('/api/library/analysis').json()['total'] == 0
     signin(main, client, monkeypatch, name='guest', admin=False)
     assert client.post('/api/library/analysis', json={}).status_code == 403
+
+
+def test_library_analysis_stops_when_the_analyzer_is_down(backend, monkeypatch):
+    main, client = backend
+    signin(main, client, monkeypatch)
+
+    class Down(FakeAnalyzer):
+        def analyze(self, path, duration=None):
+            raise main.AnalyzerUnavailable('music-analyze unreachable')
+
+    monkeypatch.setattr(main, 'analyzer', Down())
+    library_track(main, 'a.mp3')
+    main.index_library()
+    main.analyze_library('mateo')
+    status = client.get('/api/library/analysis').json()
+    assert status['status'] == 'failed' and 'unreachable' in status['detail']
+
+
+def test_similar_and_describe_rank_the_library_by_sound_under_the_filters(backend, monkeypatch):
+    main, client = backend
+    signin(main, client, monkeypatch)
+    a, a_id = library_track(main, 'a.mp3', bpm=120)
+    b, _ = library_track(main, 'b.mp3', bpm=170)
+    c, _ = library_track(main, 'c.mp3', bpm=122)
+    main.index_library()
+
+    class Sound(FakeAnalyzer):
+        def similar(self, path, limit=20):
+            return [(str(b.resolve()), 0.9), (str(c.resolve()), 0.8)] if Path(path).name == 'a.mp3' else None
+
+        def search(self, text, limit=50):
+            return [(str(c.resolve()), 0.3), (str(a.resolve()), 0.2)]
+
+    monkeypatch.setattr(main, 'analyzer', Sound())
+    titles = lambda query: [f['title'] for f in client.get('/api/library?' + query).json()['files']]
+    assert titles(f'like={a_id}') == ['a.mp3', 'b.mp3', 'c.mp3']
+    assert titles(f'like={a_id}&bpm_max=130') == ['a.mp3', 'c.mp3']
+    assert titles('describe=dark+drums') == ['c.mp3', 'a.mp3']
+    assert titles('describe=dark+drums&sort=title') == ['a.mp3', 'c.mp3']
+    b_id = next(f['id'] for f in client.get('/api/library').json()['files'] if f['title'] == 'b.mp3')
+    assert client.get(f'/api/library?like={b_id}').status_code == 409   # not analysed yet
+
+    class Down(FakeAnalyzer):
+        def search(self, text, limit=50):
+            raise main.AnalyzerUnavailable('down')
+
+    monkeypatch.setattr(main, 'analyzer', Down())
+    assert client.get('/api/library?describe=x').status_code == 503
 
 
 class FakeCatalog:
@@ -505,14 +566,6 @@ class FakeCatalog:
         return found
 
 
-class FakeModels:
-    available = True
-
-    def describe(self, audio):
-        assert len(audio) > 16000
-        return {'genre': ['Hip-Hop'], 'mood': ['Relaxed', 'Danceable']}
-
-
 def test_library_analysis_fills_genre_year_and_mood_from_catalog_then_audio(backend, monkeypatch):
     from mediafile import MediaFile
 
@@ -520,7 +573,7 @@ def test_library_analysis_fills_genre_year_and_mood_from_catalog_then_audio(back
     signin(main, client, monkeypatch)
     catalog = FakeCatalog()
     monkeypatch.setattr(main, 'Catalog', lambda config: catalog)
-    monkeypatch.setattr(main, 'models_at', lambda root: FakeModels())
+    monkeypatch.setattr(main, 'analyzer', FakeAnalyzer())
     keyed = dict(key='5A', bpm=120)
     listed, listed_id = library_track(main, 'listed.mp3', **keyed)
     unlisted, _ = library_track(main, 'unlisted.mp3', **keyed)
@@ -530,7 +583,7 @@ def test_library_analysis_fills_genre_year_and_mood_from_catalog_then_audio(back
     media = MediaFile(str(listed))
     assert media.genres == ['Boom Bap'] and media.year == 1994 and media.mood == ['Relaxed', 'Danceable']
     assert main.store.get('files', listed_id)['analysis_source'] == {
-        'genre': 'discogs', 'year': 'musicbrainz-first-release', 'mood': 'essentia-discogs-effnet-estimate'}
+        'genre': 'discogs', 'year': 'musicbrainz-first-release', 'mood': 'discogs-effnet-mood-estimate'}
     assert MediaFile(str(unlisted)).genres == ['Hip Hop']
     media = MediaFile(str(spelled))
     assert media.genres == ['Hip Hop', 'Jazz'] and media.year == 2015 and media.mood == ['Sad']
@@ -656,12 +709,9 @@ def test_analysis_revisits_tags_indexed_under_old_spelling_rules(backend, monkey
         def lookup(self, *args, **kwargs):
             return {'sources': {}}
 
-    class NoModels:
-        available = False
-
     main, _ = backend
     monkeypatch.setattr(main, 'Catalog', lambda config: NoCatalog())
-    monkeypatch.setattr(main, 'models_at', lambda root: NoModels())
+    monkeypatch.setattr(main, 'analyzer', FakeAnalyzer(genre=[], mood=[]))
     done = dict(key='5A', bpm=120, year=2001)
     merged, merged_id = library_track(main, 'merged.mp3', genre=['Rap/Hip Hop'], **done)
     junk, junk_id = library_track(main, 'junk-genre.mp3', genre=['Music'], **done)
@@ -669,8 +719,7 @@ def test_analysis_revisits_tags_indexed_under_old_spelling_rules(backend, monkey
     for id, path, raw in [(merged_id, merged, ['Rap/Hip Hop']), (junk_id, junk, ['Music'])]:
         # As indexed before the current rules: no rewrite flagged, already attempted.
         record = main.store.get('files', id)
-        main.save_file_record({**record, 'genres': raw, 'genre': raw[0], 'genre_tag': None,
-                               'analysis_attempted_mtime': path.stat().st_mtime_ns})
+        main.save_file_record({**record, 'genres': raw, 'genre': raw[0], 'genre_tag': None, 'analysis_version': 1})
     main.analyze_library('schedule')
     assert MediaFile(str(merged)).genres == ['Hip Hop']
     assert not MediaFile(str(junk)).genres

@@ -27,5 +27,7 @@ Use an explicit file list when staging; check for secrets before pushing.
 
 Run `uv sync --project acquisition --frozen --group dev`, then
 `PYTHONPATH=acquisition acquisition/.venv/bin/pytest -q acquisition/tests`.
+For `analyzer/` (music-analyze), `uv sync --project analyzer --frozen --group dev`, then
+`(cd analyzer && .venv/bin/pytest -q)`.
 Check JS with `for f in acquisition/app/static/js/*.js; do node --check "$f"; done`.
 Deploy only reviewed changes, preserving private state and manual review.

@@ -15,12 +15,10 @@ import sys
 from pathlib import Path
 
 import mutagen
-import numpy as np
 from beets.library import Item, Library
 from mediafile import Image, ImageType, MediaFile
 
 from .keys import camelot, key_fields
-from .audio_models import SAMPLE_RATE, models_at
 from .descriptors import fill_descriptors
 from .files import link, move
 from .lookup import Catalog, _identity
@@ -35,10 +33,6 @@ class IngestionCancelled(RuntimeError):
 
 # A catalog match renames a track only at the same length; remixes run longer or shorter.
 SAME_LENGTH_SECONDS = 5
-# A full album, live set or mix in one file has no single tempo or key.
-MAX_ANALYSIS_SECONDS = 20 * 60
-# DJ mixes and live sets have no single tempo or key worth tagging.
-BPM_KEY_MAX_SECONDS = 10 * 60
 _audio_index_lock = threading.Lock()
 # Library-wide lookups, rebuilt at most once a minute: publishing a 66-track album used to
 # rescan the whole library (every provenance file twice, every audio file once) per track.
@@ -221,84 +215,8 @@ def _run(args, timeout=300, cancelled=lambda: False):
         return subprocess.CompletedProcess(args, child.returncode, output, error)
 
 
-def _essentia():
-    try:
-        import essentia.standard as es
-        return es
-    except ImportError:
-        return None
-
-
-def _decode(path, rate, cancelled=lambda: False):
-    """Mono float32 audio from at most the first three minutes."""
-    raw = _run(['ffmpeg', '-v', 'error', '-i', str(path), '-t', '180',
-                '-ac', '1', '-ar', str(rate), '-f', 'f32le', '-'], 240, cancelled).stdout
-    return np.frombuffer(raw, dtype='<f4').copy()
-
-
 def _genre_text(media):
     return '; '.join(media.genres or []) or None
-
-
-def estimate_source(field):
-    if _essentia():
-        return {'bpm': 'essentia-rhythm-multifeature-estimate', 'key': 'essentia-edma-key-estimate'}[field]
-    return {'bpm': 'spectral-flux-autocorrelation-v1', 'key': 'chroma-profile-correlation-v1'}[field]
-
-
-def _analyze(path, need_bpm, need_key, cancelled=lambda: False):
-    """Estimate from at most three minutes. Existing tags always take precedence."""
-    if not need_bpm and not need_key:
-        return None, None
-    engine = _essentia()
-    if engine is not None:
-        raw = _run(['ffmpeg', '-v', 'error', '-i', str(path), '-t', '180',
-                    '-ac', '1', '-ar', '44100', '-f', 'f32le', '-'], 240, cancelled).stdout
-        audio = np.frombuffer(raw, dtype='<f4').copy()
-        if len(audio) < 44100 or np.max(np.abs(audio)) < 1e-6:
-            return None, None
-        bpm = key = None
-        if need_bpm:
-            estimate, _, confidence, _, _ = engine.RhythmExtractor2013(method='multifeature')(audio)
-            if confidence > 0 and estimate > 0:
-                bpm = round(float(estimate), 2)
-        if need_key:
-            pitch, scale, strength = engine.KeyExtractor(sampleRate=44100, profileType='edma')(audio)
-            if strength >= 0.4:
-                key = camelot(pitch + ('m' if scale == 'minor' else ''))
-        return bpm, key
-    raw = _run(['ffmpeg', '-v', 'error', '-i', str(path), '-t', '180',
-                '-ac', '1', '-ar', '11025', '-f', 'f32le', '-'], 240, cancelled).stdout
-    audio = np.frombuffer(raw, dtype='<f4')
-    if len(audio) < 4096 or float(np.max(np.abs(audio))) < 1e-6:
-        return None, None
-    window = 2048
-    hop = 256
-    frames = np.lib.stride_tricks.sliding_window_view(audio, window)[::hop]
-    spectrum = np.abs(np.fft.rfft(frames * np.hanning(window), axis=1))
-    bpm = key = None
-    if need_bpm:
-        flux = np.maximum(np.diff(spectrum, axis=0), 0).sum(axis=1)
-        flux -= flux.mean()
-        n = 1 << (2 * len(flux) - 1).bit_length()
-        transformed = np.fft.rfft(flux, n=n)
-        correlation = np.fft.irfft(transformed * transformed.conj(), n=n)[:len(flux)]
-        low, high = int(11025 / hop * 60 / 180), int(11025 / hop * 60 / 60)
-        if len(correlation) > high and np.max(correlation[low:high + 1]) > 0:
-            lag = low + int(np.argmax(correlation[low:high + 1]))
-            bpm = round(60 * 11025 / hop / lag)
-    if need_key:
-        frequencies = np.fft.rfftfreq(window, 1 / 11025)
-        valid = (frequencies >= 65) & (frequencies <= 4000)
-        pitches = np.rint(69 + 12 * np.log2(frequencies[valid] / 440)).astype(int) % 12
-        chroma = np.bincount(pitches, weights=spectrum[:, valid].sum(axis=0), minlength=12)
-        major = np.array([6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88])
-        minor = np.array([6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17])
-        scores = [(float(np.corrcoef(chroma, np.roll(profile, root))[0, 1]), root, mode)
-                  for mode, profile in [('major', major), ('minor', minor)] for root in range(12)]
-        _, root, mode = max(scores)
-        key = camelot(['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'][root] + ('m' if mode == 'minor' else ''))
-    return bpm, key
 
 
 _CATALOG_SCRIPT = r"""
@@ -344,7 +262,6 @@ class Ingestor:
         # Fail startup immediately if the runtime cannot initialize beets.
         Library(str(self.beets_path), directory=str(self.library))
         self.catalog = Catalog(self.config)
-        self.models = models_at(self.config.get('models_root') or str(Path(self.config.get('state_root', '/state')) / 'models'))
 
     def _on_disk(self, path):
         """A library path through the shared mount (where renames into it work); other paths as they are."""
@@ -443,29 +360,13 @@ class Ingestor:
                         else:
                             media.date = None
                 duration = float(stream.get('duration') or probe['format'].get('duration') or 0)
-                analysis_note = None
-                if not _preserve_tags:
-                    # Valid keys are rewritten in Camelot; anything else is not a key and gets estimated.
-                    media.initial_key = camelot(media.initial_key)
-                if _preserve_tags:
-                    bpm = key = None
-                elif duration > BPM_KEY_MAX_SECONDS and (not media.bpm_precise or not media.initial_key):
-                    bpm = key = None
-                    analysis_note = 'long-recording'
-                else:
-                    bpm, key = _analyze(work, not media.bpm_precise, not media.initial_key, cancelled)
                 estimates = {}
-                if bpm and not media.bpm_precise:
-                    media.bpm_precise = bpm
-                    estimates['bpm'] = estimate_source('bpm')
-                if key and not media.initial_key:
-                    media.initial_key = key
-                    estimates['key'] = estimate_source('key')
                 if not _preserve_tags:
-                    progress(f'Looking up genre, year and mood {number + 1}/{len(paths)}')
-                    _, found = fill_descriptors(media, self.catalog, self.models,
-                                                lambda: _decode(work, SAMPLE_RATE, cancelled),
-                                                analyze_audio=duration <= MAX_ANALYSIS_SECONDS)
+                    # Valid keys are rewritten in Camelot; anything else is not a key. BPM, key and
+                    # mood are estimated after publication by music-analyze (main.analyze_library).
+                    media.initial_key = camelot(media.initial_key)
+                    progress(f'Looking up genre and year {number + 1}/{len(paths)}')
+                    _, found = fill_descriptors(media, self.catalog)
                     estimates.update(found)
                     estimates.update(self._fill_release(media))
                 if candidate.get('source') == 'youtube' and len(paths) == 1 and not media.album and not _preserve_tags:
@@ -495,7 +396,7 @@ class Ingestor:
                               duration=duration,
                               bpm=media.bpm_precise or None, key=media.initial_key or None, genre=_genre_text(media),
                               year=media.year or None, mood=split_values(media.mood or []) or None,
-                              analysis_source=estimates, analysis_skipped=analysis_note, size=temporary.stat().st_size, duplicate=False,
+                              analysis_source=estimates, size=temporary.stat().st_size, duplicate=False,
                               candidate=candidate, job_id=job_id)
                 sidecar = destination.with_name(destination.name + '.provenance.json')
                 # Provenance first allows a retry to recover after atomic audio publication.
@@ -528,7 +429,7 @@ class Ingestor:
         """Prepare tagged copies privately; publication requires publish()."""
         private = self.state / 'prepared' / hashlib.sha256(str(job_id).encode()).hexdigest()
         worker = Ingestor({**self.config, 'state_root': str(private / 'state'), 'library_root': str(private / 'files'),
-                           'library_storage_root': str(private / 'files'), 'models_root': str(self.models.root)})
+                           'library_storage_root': str(private / 'files')})
         records = worker.process(paths, candidate, job_id, progress, cancelled, skipped=skipped)
         fields = ('artist', 'title', 'album', 'genre', 'year', 'mood', 'bpm', 'key')
         catalog_enabled = self.config.get('catalog_matching', True) and len(paths) == 1
@@ -549,8 +450,6 @@ class Ingestor:
                         record['warnings'].append(f'Requested {field} differs from embedded metadata: {requested} / {embedded}. Existing metadata retained.')
             if len(paths) > 1 and not record['existing_tags'].get('artist') and record.get('artist'):
                 record['warnings'].append(f"The files had no artist tag; {record['artist']} is from your request.")
-            if record.get('analysis_skipped') == 'long-recording':
-                record['warnings'].append('Longer than 10 minutes, likely a mix, set or full album: BPM and key were not estimated.')
             embedded_key = record['existing_tags'].get('key')
             if embedded_key and not camelot(embedded_key):
                 record['warnings'].append(f'Embedded key "{embedded_key}" is not a musical key and was not kept.')
